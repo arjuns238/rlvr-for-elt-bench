@@ -1,0 +1,47 @@
+# Secrets and generated configs that contain credentials. Never commit these.
+.env
+.env.*
+!.env.example
+*_credential.json
+*credentials*.json
+profiles.yml
+inputs/
+inputs_*/
+*.pem
+*.p8
+
+# Terraform state can hold connection passwords.
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+
+# Benchmark data, ground truth and run outputs
+data/
+ground_truth/
+runs/
+logs/
+*.zip
+
+# dbt
+target/
+dbt_packages/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+
+# Local databases
+*.duckdb
+*.duckdb.wal
+
+# Editor and OS
+.DS_Store
+.idea/
+.vscode/
