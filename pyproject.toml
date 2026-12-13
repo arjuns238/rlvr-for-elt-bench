@@ -1,0 +1,17 @@
+[project]
+name = "elt-env"
+version = "0.0.1"
+description = "A reinforcement-learning environment for ELT-Bench."
+requires-python = ">=3.11"
+# numpy<2 is what the benchmark's own evaluator asks for (evaluation/requirements.txt).
+dependencies = [
+    "numpy<2",
+    "pandas",
+]
+
+[dependency-groups]
+dev = ["pytest"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

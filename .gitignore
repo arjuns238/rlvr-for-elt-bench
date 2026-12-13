@@ -45,3 +45,6 @@ build/
 .DS_Store
 .idea/
 .vscode/
+
+# Reference checkouts of other repositories (cloned locally, not part of this repo)
+third_party/
