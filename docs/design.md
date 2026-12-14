@@ -357,6 +357,29 @@ Measured on two training steps of four `human_resources` rollouts each
   command limit could also be far below ten minutes. Neither default was
   changed: larger tasks have longer syncs, and the right limits depend on the
   task.
+- **Considered and left out: a time budget that shapes the rollout.** Three
+  designs were weighed for the slow rollout. (1) Grade a rollout at its time
+  limit instead of dropping it, as the turn limit already does, so that
+  wasting time costs the rollout and not only the step; the cookbook allows
+  it, since a tool can end a rollout and have it graded. (2) Set the limit
+  per task from a baseline measured on the machine in use, for example twice
+  the median rollout time (16 minutes for the twelve-step run, where 38 of 44
+  timed rollouts finished within 15 minutes and none of the six that ran
+  longer scored above the usual). (3) Let each group set its own deadline
+  from when most of it has finished. None was built. A limit in minutes
+  depends on the machine and on the task: about a third of a rollout's time
+  is spent on the VM (syncs, Terraform), four rollouts on 4 CPUs took three
+  times as long as on 16, and a task with more tables has more and longer
+  syncs, so a number that is right here is wrong elsewhere, and a wrong one
+  cuts off correct work. The third design also favours whichever rollout gives
+  up first. And the benchmark has no time limit at all: its own runner limits
+  turns (100, graded when they run out) and single commands (ten minutes).
+  This environment does the same with 50 turns and ten minutes, and keeps
+  the 30-minute limit only as a safety net, because a training step has to
+  end. What that costs is VM time (about 40% of the twelve-step run, roughly
+  $1.50) and the two or three rollouts in 48 that the net caught and dropped.
+  `--rollout-time-limit` and `--command-timeout` are there for anyone who
+  measures a better value for their machine and task.
 - **A rollout that outlives its time limit is dropped**, not scored, and each
   rollout's sync durations and the environment's own set-up and grading times
   are logged with its grade, so an overloaded run can be recognised.
