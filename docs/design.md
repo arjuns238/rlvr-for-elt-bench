@@ -405,8 +405,7 @@ description does not pin down. The description says of
 `video_duration_seconds` only "the total duration of the video in seconds",
 and the source table of videos has a duration column. All 12 saved
 conversations use that column and none works the duration out any other way
-(the other 45 rollouts were graded but their conversations were not kept as
-text). The benchmark's
+(the conversations of the other 45 graded rollouts were not checked). The benchmark's
 reference does not: in all 452 of its rows that have a duration, the value is
 the average view time divided by the average share of the video watched
 (`average_view_duration_seconds / average_view_duration_percentage * 100`),
