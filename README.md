@@ -78,14 +78,18 @@ times more; pick another format with `--renderer-name`.
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers, by name, by numeric address, hidden in other settings, or by changing a declared source afterwards: refused by the gateway and the source removed (16 of 16 cases as intended). A source row changed: the rollout was not graded. Other workspaces through the gateway: refused. |
 | One model rollout of `human_resources` (3 tables, 2 data models) | `Qwen4-35B-A3B` scored 1.0 (24 turns, about 6.5 minutes, under $0.10) |
 | One model rollout of `address` (9 tables from all five kinds of source, 1 data model) | `Qwen4-35B-A3B` scored 0.5: every table loaded through Airbyte, the data model wrong (58 turns, 14 minutes, under $0.30) |
-| Two training steps, 4 rollouts of `human_resources` each | rewards 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0; both steps applied; about $0.75 |
+| Two training steps, 4 rollouts of `human_resources` each (`Qwen4-35B-A3B`, `ppo`, 16 CPUs) | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 rollouts graded; both steps applied; about 10 minutes a step; $0.70 of Tinker; no source refused by the gateway; nothing left behind |
 
-Which state of the code each row ran on: the two training steps were run
-before the Airbyte gateway, the source-tamper check and the rule about
-undeclared sources existed. The two model rollouts were run with those, but
-before the gateway learned to refuse sources the task does not declare. The
-scripted rollouts and the attacks were run on the code as it is. Two steps
-show that the loop runs on real rewards, not that the model learns.
+Which state of the code each row ran on: the training steps, the scripted
+rollouts and the attacks were run on the code as it is. The two single model
+rollouts were run before the gateway learned to refuse sources the task does
+not declare. An earlier training run, before the gateway existed, gave
+1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.
+
+Two steps show that the loop runs on real rewards, not that the model learns.
+In the first step all four rewards were equal, so that update carried no
+signal; the second step's group was mixed. The one 0.75 was a data model with
+a column missing.
 
 ## The reward, in short
 
