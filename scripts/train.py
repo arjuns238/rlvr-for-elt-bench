@@ -130,6 +130,7 @@ async def main() -> None:
 
     log_path = REPO_ROOT / "runs" / ("train_stand_ins" if args.stand_ins else "train") / time.strftime("%Y%m%d-%H%M%S")
     groups: list[EltEnvGroupBuilder] = []
+    sources_seen: dict[str, str] = {}      # shared by every group, so a source changed in one group stops the next
 
     def make_group(task: str) -> EltEnvGroupBuilder:
         group = EltEnvGroupBuilder(
@@ -139,7 +140,8 @@ async def main() -> None:
             max_turns=args.max_turns, command_timeout=args.command_timeout,
             max_trajectory_tokens=context_window, max_generation_tokens=args.max_tokens_per_turn,
             parse_error_policy=ParseErrorPolicy(max_consecutive=2),
-            rollout_time_limit=args.rollout_time_limit, records_dir=log_path / "rollouts")
+            rollout_time_limit=args.rollout_time_limit, records_dir=log_path / "rollouts",
+            sources_seen=sources_seen)
         groups.append(group)
         return group
 

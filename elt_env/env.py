@@ -57,6 +57,12 @@ TOOL_PARAGRAPH = """TOOL USAGE:
 Each reply should say briefly what you are going to do next and then make one tool call. A reply without a tool call ends the task, so only do that when the pipeline is finished or you give up."""
 
 
+class SourcesChanged(RuntimeError):
+    """A task's source data is no longer what it was when this run first looked at it.
+    Until it is reloaded (scripts/vm/start_sources.sh <task>), no rollout of the task
+    can pass the content check, so none is started."""
+
+
 class GradingFailed(RuntimeError):
     """The evidence for a rollout could not be collected.
 
@@ -120,8 +126,11 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         host_scripts: str = "elt-env/scripts/vm",   # relative to the login's home folder on the host
         records_dir: Path | None = None,    # where to save each rollout's grade and Airbyte's records
         restricted_network: bool = True,    # the container's internet access is closed (start_agent_container.sh)
+        sources_seen: dict[str, str] | None = None,   # task -> fingerprint of its sources when this run first looked;
+                                                      # give every group of a run the same dict
     ):
         self.task = task
+        self.sources_seen = sources_seen if sources_seen is not None else {}
         self.group_size = group_size
         self.model_name = model_name
         self.host = host
@@ -179,7 +188,12 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         rollout = Rollout(rollout_id=f"{self.task}-{unique}", database=f"ELT_ROLLOUT_{unique}".upper())
         self.rollouts.append(rollout)       # recorded first, so cleanup knows about it whatever happens next
 
+        # Rollouts of a task read the same source databases, in this group and in later ones.
+        # If an earlier rollout changed a source, nothing started now could load the right data.
         rollout.sources_at_start = await self._source_fingerprint()
+        if rollout.sources_at_start != self.sources_seen.setdefault(self.task, rollout.sources_at_start):
+            raise SourcesChanged(f"a source of {self.task} is not what it was when this run started; "
+                                 f"reload it (scripts/vm/start_sources.sh {self.task}) and start again")
         rollout.login = await asyncio.to_thread(self.destination.create_rollout_space, rollout.database, self.task)
         self.secrets.append(rollout.login.password)
         rollout.airbyte_workspace = await self.airbyte.create_workspace(rollout.rollout_id)
@@ -233,8 +247,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
 
     async def collect_and_grade(self, rollout: Rollout) -> Grade:
         """Collect what the rollout left behind and score it. Changes nothing."""
-        # Rollouts of a task read the same source databases. If one of them changed
-        # a source, every content check after that is against the wrong data.
+        # If a source changed while this rollout ran (its own doing or a sibling's),
+        # its content check would be against the wrong data.
         if await self._source_fingerprint() != rollout.sources_at_start:
             raise GradingFailed(f"a source of {self.task} changed while {rollout.rollout_id} was running; "
                                 "reload it (scripts/vm/start_sources.sh) before the next group")

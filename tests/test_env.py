@@ -217,6 +217,20 @@ def test_a_source_changed_during_the_rollout_is_a_failed_grading(world):
         run(env.message_env.step(FINISHED))
 
 
+def test_after_a_source_changed_no_later_group_of_the_run_is_started(world):
+    """The change stays until someone reloads the source, so later rollouts could never load the right data."""
+    from elt_env.env import SourcesChanged
+    builder, host, destination, airbyte = world[:4]
+    run(builder.make_envs())                                    # the run's first look at the sources
+    host.source_fingerprint = "someone-changed-a-source"
+    later_group = EltEnvGroupBuilder(task=TASK, group_size=2, model_name="any", host=host, destination=destination,
+                                     airbyte=airbyte, ground_truth_dir=builder.ground_truth_dir,
+                                     sources_seen=builder.sources_seen)
+    with pytest.raises(SourcesChanged, match="reload it"):
+        run(later_group.make_envs())
+    run(later_group.cleanup()); run(builder.cleanup())
+
+
 def test_a_rollout_stopped_by_the_turn_limit_is_still_graded(world):
     builder, *_ = world
     builder.max_turns = 1
