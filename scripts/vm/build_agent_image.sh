@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs ON the VM. Builds the container image the agent works in.
+# Runs ON the VM. Builds the two container images a rollout can work in.
 #
 # This is the benchmark's own shared agent image, `elt-swe`, built from its
 # Dockerfile without changes: Python 3.11 with dbt (Snowflake, Databricks and
@@ -7,7 +7,13 @@
 # libraries. The benchmark's per-agent images (Claude, Codex, ...) add only
 # that agent's own program on top, which we do not need.
 #
-# Prints how long the build took and the image size.
+# On top of it comes `elt-swe:restricted`, the image rollouts normally run in. It is
+# the benchmark's own recipe for its restricted-network mode, also unchanged
+# (agents/common/offline-deps.Dockerfile): the same image with the Terraform provider
+# for Airbyte and the dbt-utils macros already inside, because a rollout's container
+# cannot download them.
+#
+# Prints how long each build took and the image sizes.
 #
 # From the laptop:
 #   scp scripts/vm/build_agent_image.sh azureuser@<vm ip>:~/
@@ -22,3 +28,11 @@ docker build -t "$IMAGE" "$BENCH_DIR/agents/SWE-agent/docker/elt-swe"
 echo "=== image build: done in $((SECONDS - start)) s"
 docker image ls "$IMAGE" --format 'image {{.Repository}}: {{.Size}}'
 docker run --rm "$IMAGE" sh -c 'terraform version | head -1; dbt --version | grep -E "installed|snowflake" | head -3; python --version'
+
+start=$SECONDS
+docker build --build-arg BASE_IMAGE="$IMAGE" -f "$BENCH_DIR/agents/common/offline-deps.Dockerfile" \
+  -t "$IMAGE:restricted" "$BENCH_DIR/agents/common"
+echo "=== restricted image build: done in $((SECONDS - start)) s"
+docker image ls "$IMAGE:restricted" --format 'image {{.Repository}}:{{.Tag}}: {{.Size}}'
+# With no network at all, the provider and the macros must already be there.
+docker run --rm --network none --entrypoint sh "$IMAGE:restricted" -c 'ls /opt/elt/terraform-providers /opt/elt/dbt_utils | head -8'

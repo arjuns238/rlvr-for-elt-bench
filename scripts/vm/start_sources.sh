@@ -69,8 +69,24 @@ wait_until_ready() {
 }
 
 load_task() {
-  # The benchmark's own loader for this task (setup/sources/<task>/data.sh).
+  # The benchmark's own loader for this task (setup/sources/<task>/data.sh): Postgres and S3.
   (cd "$SETUP_DIR/sources/$TASK" && bash data.sh "$SETUP_DIR")
+}
+
+load_mongodb() {
+  # MongoDB is not part of the per-task loader: the benchmark fills it for all 100 tasks at once
+  # with setup/mongo.py, which reads the list of collections from a file named mongo.jsonl in the
+  # folder it is started in. That script is run here unchanged, from a scratch folder whose
+  # mongo.jsonl lists only this task, so only this task's data has to be unpacked.
+  local scratch; scratch="$(mktemp -d)"
+  "$VENV/bin/python" - "$SETUP_DIR/mongo.jsonl" "$TASK" "$scratch/mongo.jsonl" <<'EOF'
+import json, sys
+everything, task, target = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3]
+json.dump({task: everything[task]} if task in everything else {}, open(target, "w"))
+print(f"MongoDB collections for {task}: {everything.get(task, 'none')}")
+EOF
+  (cd "$scratch" && "$VENV/bin/python" "$SETUP_DIR/mongo.py" --path "$SETUP_DIR")
+  rm -rf "$scratch"
 }
 
 report() {
@@ -82,6 +98,9 @@ report() {
     | while read -r table; do
         echo "$table: $(PGPASSWORD=testelt psql -h localhost -p 5433 -U postgres -d "$TASK" -At -c "select count(*) from \"$table\"") rows"
       done
+  echo "--- MongoDB collections in database $TASK"
+  docker exec elt-mongodb mongosh --quiet --eval \
+    "db.getSiblingDB('$TASK').getCollectionNames().forEach(c => print(c + ': ' + db.getSiblingDB('$TASK')[c].countDocuments() + ' documents'))" || true
   echo "--- S3 buckets"
   AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-west-2 \
     aws --endpoint-url=http://localhost:4566 s3 ls --recursive "s3://${TASK//_/-}-bucket" || true
@@ -94,4 +113,5 @@ step "start source containers" start_containers
 step "connect Airbyte to the source network" connect_airbyte
 step "wait for the sources" wait_until_ready
 step "load $TASK" load_task
+step "load $TASK into MongoDB" load_mongodb
 step "what is loaded" report

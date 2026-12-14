@@ -10,6 +10,9 @@
 #   airbyte_jobs.sh cancel <id>   cancel one job
 #   airbyte_jobs.sh create-workspace <name>    make a new, empty workspace (to test per-rollout isolation)
 #   airbyte_jobs.sh delete-workspace <id>      remove a workspace
+#   airbyte_jobs.sh evidence <workspace id>    everything on record for one workspace, as one JSON
+#                                              document: connections, sources, destinations, and
+#                                              every job with its per-table row counts
 #
 # This is what the environment would read to check that Airbyte did the loading.
 set -euo pipefail
@@ -54,9 +57,32 @@ case "${1:-jobs}" in
   delete-workspace)
     api "api/public/v1/workspaces/${2:?workspace id}" -X DELETE -w 'HTTP %{http_code}\n'
     ;;
+  evidence)
+    # This is what the environment reads to decide whether Airbyte loaded each table.
+    # Answers go through files, because a job's full record is too long for a command line.
+    workspace="${2:?workspace id}"
+    tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+    api "api/public/v1/connections?workspaceIds=$workspace&limit=100&includeDeleted=true" > "$tmp/connections.json"
+    api "api/public/v1/sources?workspaceIds=$workspace&limit=100&includeDeleted=true" > "$tmp/sources.json"
+    api "api/public/v1/destinations?workspaceIds=$workspace&limit=100&includeDeleted=true" > "$tmp/destinations.json"
+    api "api/public/v1/jobs?workspaceIds=$workspace&limit=100" > "$tmp/jobs.json"
+    : > "$tmp/details.jsonl"
+    for id in $(jq -r '.data[]?.jobId' "$tmp/jobs.json"); do
+      # The internal API keeps per-table statistics that the public one leaves out.
+      # Only the fields that are used are kept; the rest is mostly log text.
+      api "api/v1/jobs/get" -X POST -d "{\"id\": $id}" \
+        | jq -c '{job: (.job | {id, configType, configId, status}),
+                  attempts: [.attempts[] | {attempt: (.attempt | {id, status, totalStats, streamStats})}]}' \
+        >> "$tmp/details.jsonl"
+    done
+    jq -n --slurpfile c "$tmp/connections.json" --slurpfile s "$tmp/sources.json" \
+          --slurpfile d "$tmp/destinations.json" --slurpfile j "$tmp/jobs.json" --slurpfile jd "$tmp/details.jsonl" \
+      '{connections: ($c[0].data // []), sources: ($s[0].data // []), destinations: ($d[0].data // []),
+        jobs: ($j[0].data // []), job_details: $jd}'
+    ;;
   cancel)
     api "api/public/v1/jobs/${2:?job id}" -X DELETE | jq -c '{jobId, status}'
     ;;
   *)
-    sed -n '2,11p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    sed -n '2,15p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 1 ;;
 esac
