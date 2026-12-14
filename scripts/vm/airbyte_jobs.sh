@@ -4,7 +4,8 @@
 # except `cancel`, `create-workspace` and `delete-workspace`.
 #
 #   airbyte_jobs.sh jobs          one line per sync job: id, connection, status, duration, rows, bytes
-#   airbyte_jobs.sh job <id>      the full record of one job, including per-table counts if Airbyte has them
+#   airbyte_jobs.sh job <id>      the full record of one job, including per-table counts if Airbyte has them,
+#                                 and for each attempt that failed, why
 #   airbyte_jobs.sh connections   one line per connection: id, name, schedule, tables
 #   airbyte_jobs.sh workspaces    the workspaces that exist
 #   airbyte_jobs.sh cancel <id>   cancel one job
@@ -12,7 +13,8 @@
 #   airbyte_jobs.sh delete-workspace <id>      remove a workspace
 #   airbyte_jobs.sh evidence <workspace id>    everything on record for one workspace, as one JSON
 #                                              document: connections, sources, destinations, and
-#                                              every job with its per-table row counts
+#                                              every job with its per-table row counts and, for
+#                                              each attempt that failed, why it failed
 #
 # This is what the environment would read to check that Airbyte did the loading.
 set -euo pipefail
@@ -25,6 +27,11 @@ airbyte_password() {
     kubectl --kubeconfig=/etc/kubernetes/admin.conf -n airbyte-abctl \
     get secret airbyte-auth-secrets -o jsonpath='{.data.instance-admin-password}' | base64 -d
 }
+
+# For jq: why one attempt failed, as Airbyte recorded it, without the stack trace.
+# (A rollout reads the same from Airbyte itself, through its gateway: documentation/job_logs.md.)
+WHY_FAILED='def why_failed: [.failureSummary.failures[]?
+  | {failureOrigin, failureType, externalMessage: (.externalMessage // "" | .[0:2000]), internalMessage: (.internalMessage // "" | .[0:2000])}];'
 
 api() {
   # api <path under the server root> [extra curl arguments]
@@ -41,8 +48,10 @@ case "${1:-jobs}" in
   job)
     # The internal API keeps more detail than the public one: attempts and per-stream statistics.
     api "api/v1/jobs/get" -X POST -d "{\"id\": ${2:?job id}}" \
-      | jq '{job: .job | {id, configType, status, createdAt, updatedAt, aggregatedStats, streamAggregatedStats},
-             attempts: [.attempts[] | .attempt | {id, status, createdAt, endedAt, recordsSynced, bytesSynced, totalStats, streamStats}]}'
+      | jq "$WHY_FAILED"'
+            {job: .job | {id, configType, status, createdAt, updatedAt, aggregatedStats, streamAggregatedStats},
+             attempts: [.attempts[] | .attempt | {id, status, createdAt, endedAt, recordsSynced, bytesSynced, totalStats, streamStats,
+                                                  failures: why_failed}]}'
     ;;
   connections)
     api "api/public/v1/connections?limit=100" \
@@ -71,8 +80,9 @@ case "${1:-jobs}" in
       # The internal API keeps per-table statistics that the public one leaves out.
       # Only the fields that are used are kept; the rest is mostly log text.
       api "api/v1/jobs/get" -X POST -d "{\"id\": $id}" \
-        | jq -c '{job: (.job | {id, configType, configId, status}),
-                  attempts: [.attempts[] | {attempt: (.attempt | {id, status, totalStats, streamStats})}]}' \
+        | jq -c "$WHY_FAILED"'
+                 {job: (.job | {id, configType, configId, status}),
+                  attempts: [.attempts[] | {attempt: (.attempt | {id, status, totalStats, streamStats, failures: why_failed})}]}' \
         >> "$tmp/details.jsonl"
     done
     jq -n --slurpfile c "$tmp/connections.json" --slurpfile s "$tmp/sources.json" \

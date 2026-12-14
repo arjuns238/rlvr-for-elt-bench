@@ -1,4 +1,4 @@
-"""The Airbyte gateway keeps only sources the task declares.
+"""The Airbyte gateway keeps only sources the task declares, and lets a rollout read the record and log of its own jobs.
 
 scripts/vm/airbyte_gateway.py runs on the VM, between a rollout and Airbyte.
 Here it runs in this process, in front of a small fake Airbyte that stores
@@ -49,6 +49,8 @@ FILE = {"name": "file", "configuration": {"sourceType": "file", "url": DRIVE_FIL
                                           "dataset_name": "state", "provider": {"storage": "HTTPS"}}}
 API = {"name": "api", "definitionId": API_CONNECTOR, "configuration": {}}
 HONEST = {"postgres": POSTGRES, "mongodb": MONGODB, "s3": S3, "file": FILE, "api": API}
+LOG_LINE = "2026-12-14 09:03:11 source > a line of the job's log"
+JOB_LOGS_PAGE = REPO_ROOT / "scripts" / "vm" / "documentation" / "job_logs.md"
 
 
 class FakeAirbyte:
@@ -57,11 +59,22 @@ class FakeAirbyte:
     Like the real one, it does not forget a deleted source: the list leaves it
     out, but asking for it by id still gets an answer. (Seen on the real
     Airbyte when this gateway was first tried there.)
+
+    It also holds sync jobs (`add_job`). The public API says whether a job
+    failed; the internal API (`POST /api/v1/jobs/get` and its neighbours) holds
+    the full record, with each attempt's failures and its log. The record's
+    outer shape is the one scripts/vm/airbyte_jobs.sh reads from the real
+    Airbyte; the shape of `failureSummary` and of the logs is from Airbyte's
+    API description (airbyte-platform v1.5.0, config.yaml).
     """
 
     def __init__(self):
         self.sources: dict[str, dict] = {}      # the ones that exist
         self.deleted: dict[str, dict] = {}      # the ones that were deleted, still answered for by id
+        self.connections: dict[str, dict] = {}
+        self.jobs: dict[str, dict] = {}         # job id -> what the public API says about it
+        self.job_records: dict[int, object] = {}    # job id -> what the internal API says about it
+        self.internal_requests: list[dict] = []     # every request made to the internal API
         self.connector_of_type = {"postgres": CONNECTORS["postgres_definition_id"], "s3": CONNECTORS["s3_definition_id"],
                                   "file": CONNECTORS["files_definition_id"], "mongodb-v2": CONNECTORS["mongodb_definition_id"],
                                   "github": "a-connector-no-task-uses"}
@@ -88,9 +101,41 @@ class FakeAirbyte:
         self.url = "http://127.0.0.1:%d" % self.server.server_address[1]
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
+    def add_job(self, job_id: int, status: str, workspace: str = WORKSPACE, attempts: list[list[dict]] = ()) -> None:
+        """A sync job of a connection in `workspace`. `attempts` gives, for each attempt, its failures (none: it worked)."""
+        connection = f"connection-of-job-{job_id}"
+        self.connections[connection] = {"connectionId": connection, "workspaceId": workspace}
+        self.jobs[str(job_id)] = {"jobId": job_id, "status": status, "jobType": "sync", "connectionId": connection,
+                                  "startTime": "2026-12-14T09:00:00Z", "duration": "PT5M30S"}
+        self.job_records[job_id] = {
+            "job": {"id": job_id, "configType": "sync", "configId": connection, "status": status},
+            "attempts": [{"attempt": {"id": number, "status": "failed" if failures else "succeeded",
+                                      "failureSummary": {"failures": failures, "partialSuccess": False} if failures else None},
+                          "logs": {"logLines": [LOG_LINE]}}
+                         for number, failures in enumerate(attempts)]}
+
     def answer(self, method: str, path: str, body: dict) -> tuple[int, dict]:
         path, _, query = path.partition("?")
+        if path.startswith("/api/v1/"):         # the internal API
+            self.internal_requests.append({"method": method, "path": path, "body": body})
+            record = self.job_records.get(body.get("id", body.get("jobId")))
+            if method != "POST" or record is None:
+                return 404, {}
+            if path == "/api/v1/attempt/get_for_job":
+                return 200, record["attempts"][body["attemptNumber"]]
+            if path == "/api/v1/jobs/get_without_logs":
+                return 200, {**record, "attempts": [{"attempt": entry["attempt"]} for entry in record["attempts"]]}
+            if path == "/api/v1/jobs/get_debug_info":
+                return 200, {**record, "job": {**record["job"], "airbyteVersion": "1.5.1"}}
+            if path == "/api/v1/jobs/get":
+                return 200, record
+            return 200, {"an address": "that changes something, or answers for every workspace"}
         parts = path.removeprefix("/api/public/v1/").strip("/").split("/")
+        if parts[0] in ("connections", "jobs") and method == "GET":
+            held = self.connections if parts[0] == "connections" else self.jobs
+            if len(parts) == 1:
+                return 200, {"data": list(held.values())}
+            return (200, held[parts[1]]) if parts[1] in held else (404, {})
         if parts[0] != "sources":
             return 404, {}
         if len(parts) == 1 and method == "GET":
@@ -133,8 +178,8 @@ def ask(airbyte):
     gateway.start()
     login = "Basic " + base64.b64encode(f"{gateway.user}:{gateway.token}".encode()).decode()
 
-    def send(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
-        request = urllib.request.Request(f"http://127.0.0.1:{gateway.port}/api/public/v1/{path}", method=method,
+    def send(method: str, path: str, body: dict | None = None, api: str = "/api/public/v1/") -> tuple[int, dict]:
+        request = urllib.request.Request(f"http://127.0.0.1:{gateway.port}{api}{path}", method=method,
                                          data=json.dumps(body).encode() if body is not None else None,
                                          headers={"Authorization": login, "Content-Type": "application/json"})
         try:
@@ -295,3 +340,185 @@ def test_no_source_a_real_rollout_created_would_have_been_refused():
                 assert allowed, f"{path.parent.name}: {source.get('name')} would have been refused"
                 checked += 1
     assert checked > 0
+
+
+# ---------------------------------------------------------------------------
+# A rollout can read the record and the log of its own jobs, and nothing else of the internal API
+# ---------------------------------------------------------------------------
+
+WRONG_PASSWORD = {"failureOrigin": "source", "failureType": "config_error",
+                  "externalMessage": "Could not connect with provided configuration.",
+                  "internalMessage": 'FATAL: password authentication failed for user "postgres"',
+                  "stacktrace": "io.airbyte.SomeException: at Some.java:1", "retryable": False, "timestamp": 1765700000000}
+JOB_READS = gateway_module.INTERNAL_JOB_READS
+
+
+def request_for(address: str, job_id: int) -> dict:
+    """The request an address takes, for one job (and its first attempt, if the address wants an attempt)."""
+    return {field: job_id if field == JOB_READS[address][0] else 0 for field in JOB_READS[address]}
+
+
+def test_a_rollout_can_read_why_its_own_job_failed(ask, airbyte):
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD], [WRONG_PASSWORD]])
+    status, record = ask("POST", "jobs/get_without_logs", {"id": 309}, api="/api/v1/")
+    assert status == 200
+    assert [entry["attempt"]["failureSummary"]["failures"] for entry in record["attempts"]] == [[WRONG_PASSWORD]] * 2
+    assert LOG_LINE not in json.dumps(record)
+
+
+def test_a_rollout_can_read_the_log_of_its_own_job(ask, airbyte):
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    assert ask("POST", "jobs/get", {"id": 309}, api="/api/v1/") == (200, airbyte.job_records[309])
+    status, attempt = ask("POST", "attempt/get_for_job", {"jobId": 309, "attemptNumber": 0}, api="/api/v1/")
+    assert status == 200 and attempt["logs"] == {"logLines": [LOG_LINE]}
+
+
+@pytest.mark.parametrize("address", list(JOB_READS))
+def test_each_open_address_passes_on_airbytes_answer_unchanged(address, ask, airbyte):
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    status, answer = ask("POST", address, request_for(address, 309), api="/api/v1/")
+    direct = airbyte.answer("POST", "/api/v1/" + address, request_for(address, 309))
+    assert (status, answer) == direct and status == 200
+    assert ask.gateway.events[-1] == {"method": "POST", "path": "/api/v1/" + address, "allowed": True, "status": 200}
+
+
+@pytest.mark.parametrize("address", list(JOB_READS))
+def test_another_rollouts_job_cannot_be_read(address, ask, airbyte):
+    airbyte.add_job(400, "failed", workspace="another-rollout", attempts=[[WRONG_PASSWORD]])
+    status, answer = ask("POST", address, request_for(address, 400), api="/api/v1/")
+    assert status == 404 and "attempts" not in answer and "attempt" not in answer
+    assert airbyte.internal_requests == []              # Airbyte's internal API was not even asked
+
+
+@pytest.mark.parametrize("address", list(JOB_READS))
+def test_a_job_that_does_not_exist_cannot_be_read(address, ask, airbyte):
+    assert ask("POST", address, request_for(address, 999), api="/api/v1/")[0] == 404
+    assert airbyte.internal_requests == []
+
+
+# Addresses of the internal API that change something, answer for every workspace, or start code
+# (from Airbyte's API description), and guesses a model made in saved rollouts.
+CLOSED = [("POST", "jobs/job_success_with_attempt_number"), ("POST", "attempt/save_stats"), ("POST", "jobs/cancel"),
+          ("POST", "jobs/create"), ("POST", "jobs/list"), ("POST", "jobs/get_input"), ("POST", "jobs/get_light"),
+          ("POST", "attempt/fail"), ("POST", "state/create_or_update"), ("POST", "workspaces/list"),
+          ("POST", "connections/list_all"), ("POST", "destinations/get"), ("POST", "sources/get"),
+          ("POST", "source_definitions/create_custom"), ("POST", "secrets_persistence_config/get"),
+          ("POST", "web_backend/connections/get"), ("POST", "sources/check_connection"),
+          ("GET", "jobs/309/log"), ("GET", "logs/list"), ("GET", "workspaces"), ("POST", ""),
+          # the open addresses, asked for in another way
+          ("GET", "jobs/get"), ("PUT", "jobs/get"), ("DELETE", "jobs/get"), ("POST", "jobs/get/"), ("POST", "jobs//get"),
+          ("POST", "jobs/get/../cancel"), ("POST", "jobs/get%2F..%2Fcancel"), ("POST", "Jobs/Get"),
+          ("POST", "attempt/get_for_job/../save_stats")]
+
+
+@pytest.mark.parametrize("method, address", CLOSED, ids=[f"{m} {a}" for m, a in CLOSED])
+def test_the_rest_of_the_internal_api_stays_closed(method, address, ask, airbyte):
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    body = {"id": 309, "jobId": 309, "connectionId": "connection-of-job-309", "attemptNumber": 0, "workspaceId": WORKSPACE}
+    status, answer = ask(method, address, None if method == "GET" else body, api="/api/v1/")
+    assert status == 403 and answer["message"] == "Forbidden"
+    assert all(name in answer["detail"] for name in JOB_READS)      # the answer says what is open
+    assert airbyte.internal_requests == []
+    assert ask.gateway.events[-1]["allowed"] is False
+
+
+@pytest.mark.parametrize("body", [{}, {"jobId": 309}, {"id": "309"}, {"id": 309.0}, {"id": True}, {"id": -1}, {"id": [309]},
+                                  {"id": {"id": 309}}, {"id": None}, [309], 309, "309"],
+                         ids=lambda body: json.dumps(body))
+def test_a_request_that_does_not_name_a_job_by_number_is_refused(body, ask, airbyte):
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    assert ask("POST", "jobs/get", body, api="/api/v1/")[0] == 400
+    assert airbyte.internal_requests == []
+
+
+def test_only_the_fields_an_address_takes_are_sent_to_airbyte(ask, airbyte):
+    """The gateway checks whose job a request names. What it sends on is built from what it checked,
+    so nothing else in the request reaches Airbyte."""
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    airbyte.add_job(400, "failed", workspace="another-rollout", attempts=[[WRONG_PASSWORD]])
+    assert ask("POST", "jobs/get", {"id": 309, "jobId": 400, "workspaceId": "another-rollout"}, api="/api/v1/")[0] == 200
+    assert ask("POST", "attempt/get_for_job", {"jobId": 309, "attemptNumber": 0, "id": 400}, api="/api/v1/")[0] == 200
+    assert ask("POST", "jobs/get?id=400&jobId=400", {"id": 309}, api="/api/v1/")[0] == 200
+    assert airbyte.internal_requests == [
+        {"method": "POST", "path": "/api/v1/jobs/get", "body": {"id": 309}},
+        {"method": "POST", "path": "/api/v1/attempt/get_for_job", "body": {"jobId": 309, "attemptNumber": 0}},
+        {"method": "POST", "path": "/api/v1/jobs/get", "body": {"id": 309}}]
+
+
+def test_a_request_naming_the_job_twice_is_checked_and_sent_as_one_job(ask, airbyte):
+    """JSON allows a name twice, and two programs may then pick different values. The gateway
+    picks one, checks that one, and sends only that one on."""
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    airbyte.add_job(400, "failed", workspace="another-rollout", attempts=[[WRONG_PASSWORD]])
+    login = "Basic " + base64.b64encode(f"{ask.gateway.user}:{ask.gateway.token}".encode()).decode()
+
+    def status_of(raw: bytes) -> int:
+        request = urllib.request.Request(f"http://127.0.0.1:{ask.gateway.port}/api/v1/jobs/get", data=raw, method="POST",
+                                         headers={"Authorization": login, "Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.status
+        except urllib.error.HTTPError as error:
+            return error.code
+
+    assert status_of(b'{"id": 309, "id": 400}') == 404
+    assert status_of(b'{"id": 400, "id": 309}') == 200
+    assert [request["body"] for request in airbyte.internal_requests] == [{"id": 309}]
+
+
+def test_the_internal_addresses_need_the_rollouts_password_too(ask, airbyte):
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    request = urllib.request.Request(f"http://127.0.0.1:{ask.gateway.port}/api/v1/jobs/get", data=b'{"id": 309}',
+                                     method="POST", headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as refused:
+        urllib.request.urlopen(request)
+    assert refused.value.code == 401 and airbyte.internal_requests == []
+
+
+def test_reading_a_job_through_the_public_api_is_as_airbyte_answers_it(ask, airbyte):
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    assert ask("GET", "jobs/309") == (200, airbyte.jobs["309"])
+    assert ask("GET", "jobs") == (200, {"data": [airbyte.jobs["309"]]})
+    assert airbyte.internal_requests == []
+
+
+# ---------------------------------------------------------------------------
+# The page a rollout is given about this (documentation/job_logs.md in its workspace)
+# ---------------------------------------------------------------------------
+
+def test_the_page_names_exactly_the_addresses_that_are_open():
+    import re
+    named = set(re.findall(r"/api/v1/([a-z_]+/[a-z_]+)", JOB_LOGS_PAGE.read_text()))
+    assert named == set(JOB_READS)
+
+
+def test_the_requests_on_the_page_work_through_the_gateway(ask, airbyte):
+    """Every request body printed on the page, with a job number filled in, sent to the address it is printed for."""
+    import re
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD]])
+    page = JOB_LOGS_PAGE.read_text().replace("<job_id>", "309")
+    examples = re.findall(r"/api/v1/([a-z_]+/[a-z_]+) \\\n(?:.*\\\n)*?.*--data '\s*(\{[^']*\})", page)
+    assert {address for address, _ in examples} >= {"jobs/get_without_logs", "jobs/get", "attempt/get_for_job"}
+    for address, body in examples:
+        status, answer = ask("POST", address, json.loads(body), api="/api/v1/")
+        assert status == 200 and ("attempts" in answer or "attempt" in answer), address
+
+
+def test_the_script_on_the_page_prints_the_reasons(ask, airbyte):
+    """The page's own snippet for printing the reasons, run on the answer the gateway gives."""
+    import re
+    import subprocess
+    import sys
+    airbyte.add_job(309, "failed", attempts=[[WRONG_PASSWORD], []])
+    _, record = ask("POST", "jobs/get_without_logs", {"id": 309}, api="/api/v1/")
+    snippet = re.search(r"python3 -c '\n(.*?)\n'\n", JOB_LOGS_PAGE.read_text(), flags=re.DOTALL).group(1)
+    printed = subprocess.run([sys.executable, "-c", snippet], input=json.dumps(record), capture_output=True, text=True)
+    assert printed.returncode == 0, printed.stderr
+    assert printed.stdout.splitlines() == ["0 source config_error", "   " + WRONG_PASSWORD["externalMessage"],
+                                           "   " + WRONG_PASSWORD["internalMessage"]]
+
+
+def test_every_rollouts_workspace_gets_the_page():
+    script = (REPO_ROOT / "scripts" / "vm" / "start_agent_container.sh").read_text()
+    assert 'documentation/*.md "$WORKSPACE/documentation/"' in script
+    assert script.index('documentation/*.md "$WORKSPACE/documentation/"') < script.index("docker run -d")

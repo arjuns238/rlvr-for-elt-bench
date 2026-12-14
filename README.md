@@ -21,7 +21,7 @@ uv sync                         # uses Python 3.11 (.python-version), which uv d
 uv run pytest
 ```
 
-About 320 tests, half a minute. They need no account, no key and no network:
+About 380 tests, a minute and a half. They need no account, no key and no network:
 every test runs with outside connections refused. `.github/workflows/tests.yml`
 runs the same three commands on Linux at every push.
 
@@ -50,7 +50,7 @@ models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
 |---|---|
 | `test_reward.py` | each rule of the reward on a small example |
 | `test_env.py` | one group's set-up, tool, grading and cleanup, including a run stopped half way |
-| `test_airbyte.py`, `test_gateway.py` | reading Airbyte's records; the gateway that keeps only declared sources |
+| `test_airbyte.py`, `test_gateway.py` | reading Airbyte's records; the gateway that keeps only declared sources and lets a rollout read the record and log of its own jobs; the page that documents this |
 | `test_snowflake.py` | what the Snowflake destination asks Snowflake to do, against a recording connection; that every destination has the same methods |
 | `test_dataset.py`, `test_scripts.py` | the training batches; cutting a training run short; the evaluation summary; the timing breakdown |
 | `test_official.py`, `test_sandbox.py`, `test_dry_run_parity.py` | the benchmark's own code as used here; running commands; replay of a hand-solved task against the official grader |
@@ -144,7 +144,11 @@ learning, on the one task of the baseline whose rollouts ended differently:
 
 - **The reward had little room to move.** One of the task's three data models
   (`youtube__video_report`) was right in none of 57 graded rollouts, before,
-  during or after training, which caps the task at 0.83. A second was right in
+  during or after training, which caps the task at 0.83. The cause is one
+  column the task's description does not pin down: the reference works the
+  video's duration out from the view figures, and every rollout read it from
+  the table of videos, which holds almost none of them (`docs/design.md`,
+  section 6). A second was right in
   53 of 57. Almost all the difference between rollouts came from the third,
   right in 13 of 57.
 - **48 rollouts is very little.** The cookbook's simplest example trains on
@@ -171,11 +175,16 @@ nothing); one had every sync fail and kept retrying; two ran to the 30-minute
 limit and were dropped. With `--rollout-time-limit 900` those five steps would
 have ended at 15 minutes, at the price of three more rollouts dropped.
 
-**A rollout cannot see why a sync failed.** The gateway passes on a job's
-status and refuses Airbyte's job logs, so the rollout whose syncs all failed
-saw only "failed" five times. (Its three siblings synced at the same time, so
-the fault was in its own configuration; Airbyte's reason is not in the saved
-records either.)
+**A rollout could not see why a sync failed.** Airbyte's public API says only
+that a job failed; the reason is in its internal API, which the gateway keeps
+closed. The rollout whose syncs all failed saw "failed" five times and looked
+for a log at addresses Airbyte does not have. (Its three siblings synced at
+the same time, so the fault was probably in its own configuration; Airbyte's
+reason was not in the saved records either.) A rollout can now read the
+record and the log of its own jobs through four read-only addresses of
+Airbyte's internal API, and its workspace has a page that shows how
+(`documentation/job_logs.md`); the saved evidence keeps the reasons. See
+`docs/design.md`. Tested against a stand-in Airbyte, not yet on the real one.
 
 The attacks can be run again. From the laptop, 16 cases against a rollout's
 Airbyte gateway, from inside its container (the last line printed says how many
@@ -301,8 +310,11 @@ took 14 minutes on 4 CPUs.
   rule and has never fired. It cannot see a source that was deleted afterwards.
 - A rollout that deletes its own Airbyte pipeline before it ends loses the
   credit for loading: Airbyte no longer says where a deleted source read from.
-- A rollout sees whether a sync succeeded but not why it failed: the gateway
-  refuses Airbyte's job logs and schema-discovery requests. The benchmark's
-  own agent, holding Airbyte's admin login, can read them.
+- A rollout can read why its own sync failed, and the log, but cannot test a
+  connection before syncing: Airbyte offers that only on its internal API,
+  which stays closed apart from four addresses that read one job. Reading a
+  failed job is tested against a stand-in Airbyte, not yet on the real one.
+- Each rollout's `documentation` folder has one page the benchmark does not
+  have (`job_logs.md`). A model evaluated elsewhere will not find it there.
 - A reply without a tool call ends a rollout. A weak model that answers with a
   plan and no command scores zero for that reason alone.

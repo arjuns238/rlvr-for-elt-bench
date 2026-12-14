@@ -51,6 +51,13 @@ for item in "$BENCH_DIR/inputs/$TASK"/*; do
   cp -r "$item" "$WORKSPACE/"
 done
 
+# 1b. Add this environment's own pages to the benchmark's documentation folder.
+#     The benchmark's agent holds Airbyte's admin login and can look up anything on the
+#     web; a rollout here can do neither, so what it is allowed to ask Airbyte beyond the
+#     benchmark's own pages is written down for it (documentation/job_logs.md: why a sync failed).
+mkdir -p "$WORKSPACE/documentation"
+cp "$(dirname "${BASH_SOURCE[0]}")"/documentation/*.md "$WORKSPACE/documentation/"
+
 # 2. Write this rollout's values into config.yaml, save the list of sources it may
 #    have for the gateway, and note which warehouse it is.
 DESTINATION="$(ROLLOUT_REQUEST="$REQUEST" "$VENV/bin/python" - "$WORKSPACE/config.yaml" "$GUARD_DIR/allowed_sources.json" <<'EOF'

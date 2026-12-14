@@ -22,8 +22,11 @@ the rollout's own workspace:
       a sync
     reading, changing or       allowed for objects that belong to the rollout's workspace
       deleting one object
+    a job's full record        allowed for the rollout's own jobs: what happened in each attempt,
+      and its log                why it failed, and the log. These are four addresses of Airbyte's
+                                 internal API (`INTERNAL_JOB_READS`); they only read.
     workspaces                 the rollout can read its own; it cannot create or delete any
-    anything else              refused, including Airbyte's internal API
+    anything else              refused, including the rest of Airbyte's internal API
 
 Every request is recorded (method, path, allowed or refused and why), never its body.
 """
@@ -45,6 +48,22 @@ PUBLIC_API = "/api/public/v1/"
 # The kinds of object the public API has, and for each the field that says whose it is.
 OWNED_KINDS = ("sources", "destinations", "connections", "jobs")
 SOURCE_NOT_DECLARED = "source not declared"     # the reason recorded when a source is refused
+
+# Airbyte's public API says that a job failed, not why. The reason and the log are in
+# its internal API, the one Airbyte's own screens read. That API is not only for
+# reading: Airbyte's own workers report through it (a job's outcome, the rows it
+# loaded), it answers for every workspace at once, and it can register new connectors.
+# So it stays closed, except for these addresses. Each only reads, and each names one
+# job, which must be the rollout's own. Airbyte's answer is passed on unchanged.
+#
+#     address under /api/v1/      the fields of its request (the first is the job's id)
+INTERNAL_API = "/api/v1/"
+INTERNAL_JOB_READS = {
+    "jobs/get": ("id",),                                # the job, every attempt with its failure, and the logs
+    "jobs/get_without_logs": ("id",),                   # the same without the logs
+    "jobs/get_debug_info": ("id",),                     # the job with the connectors' versions, and the logs
+    "attempt/get_for_job": ("jobId", "attemptNumber"),  # one attempt and its log
+}
 
 
 # ---- which sources a rollout may have --------------------------------------
@@ -288,8 +307,29 @@ class AirbyteGateway:
 
         if not hmac.compare_digest(request.headers.get("Authorization", ""), self._expected):
             return refuse("sign in with the username and password from config.yaml", status=401)
+        if url.path.startswith(INTERNAL_API):
+            # The internal API: only the addresses that read one job, and only for the rollout's own job.
+            address = url.path[len(INTERNAL_API):]
+            open_addresses = ", ".join(f"POST {INTERNAL_API}{name}" for name in INTERNAL_JOB_READS)
+            if method != "POST" or address not in INTERNAL_JOB_READS:
+                return refuse("of Airbyte's internal API only these are available, for this rollout's own jobs: "
+                              + open_addresses)
+            fields = INTERNAL_JOB_READS[address]
+            try:
+                asked = json.loads(body or b"{}")
+            except ValueError:
+                return refuse("the request body is not JSON", status=400)
+            # Only the fields the address takes are sent on, each a plain number, so Airbyte cannot
+            # read the request differently from how it was checked here.
+            wanted = {field: asked[field] for field in fields if isinstance(asked, dict) and field in asked}
+            if fields[0] not in wanted or not all(type(value) is int and value >= 0 for value in wanted.values()):
+                return refuse("the request must name a job by its number, like " + json.dumps({f: 0 for f in fields}),
+                              status=400)
+            if not self._owns("jobs", str(wanted[fields[0]])):
+                return refuse("not one of this rollout's jobs", status=404)
+            return answer(*self._ask("POST", INTERNAL_API + address, json.dumps(wanted).encode()), True)
         if not url.path.startswith(PUBLIC_API):
-            return refuse("only Airbyte's public API is available")
+            return refuse("only Airbyte's API is available: " + PUBLIC_API + " and, for a job's record, " + INTERNAL_API)
         parts = [part for part in url.path[len(PUBLIC_API):].split("/") if part]
         kind = parts[0] if parts else "health"
 

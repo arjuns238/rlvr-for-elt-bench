@@ -337,6 +337,9 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         self.extra_metrics[rollout.rollout_id] = {
             "airbyte_syncs": float(len(durations)),
             "airbyte_sync_seconds_max": max(durations, default=0.0),
+            # Sync jobs that failed. Why each failed is in the saved evidence (`failures` of each attempt).
+            "airbyte_syncs_failed": float(sum(job.get("jobType") == "sync" and job.get("status") == "failed"
+                                              for job in evidence.get("jobs", []))),
             # How often the gateway refused to keep a source the task does not declare. Logged, not rewarded.
             "airbyte_sources_refused": float(await self._sources_refused(rollout)),
             # Where the environment's own time went for this rollout: setting it up, and this grading.

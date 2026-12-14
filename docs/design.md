@@ -69,6 +69,49 @@ Choices, and why:
 - **The benchmark's own numbers are logged next to the reward**, so a rollout
   the benchmark would count and this reward does not shows up as a difference.
 
+**Is all-or-nothing too coarse to train on?** It can be. In the twelve-step
+run on `youtube_analytics` (section 6), 32 rollouts were paid 0.67; half of
+them had 30 to 33 of the task's 37 data-model columns right and half had 16.
+Three rollouts with 19 columns right were paid 0.83, more than rollouts with
+33. On one data model no rollout was ever right, yet 15 had 17 of its 18
+columns right and 25 had not aggregated at all. A reward per column would
+have told these apart.
+
+Whether training on such a reward gives a better model is not settled in
+published work, and could not be measured here. What the studies that
+compare the two report:
+
+| Study | Compared | Result |
+|---|---|---|
+| Li et al. 2026, code, three models | right-or-wrong vs share of tests passed | no gain (40.6 vs 40.9 and 46.4 vs 44.2, right-or-wrong first); partial credit learns faster early and reaches the same ceiling |
+| Magistral (Mistral 2025), code | the same | partial credit discarded a third as much data and ended 2% lower |
+| VeRPO (Wang et al. 2026), code | right-or-wrong, plain share of tests, share weighted towards hard tests | plain share slightly worse than right-or-wrong; the weighted share clearly better. In over half the problems more than 90% of the tests were easy ones |
+| SWE-RL (Meta 2025), code changes | exact match vs a 0-to-1 similarity score | similarity much better (34.8 vs 29.0); the exact-match reward stayed near zero all through training |
+| Reasoning-SQL (Google 2025), SQL | result right-or-wrong vs added partial rewards | partial better by 1.7 points |
+| Arctic-Text2SQL-R1 (Snowflake 2025), SQL | 1 if right, 0.1 if the query runs, else 0, vs Reasoning-SQL's reward | the simple reward better, with the training data also changed; finer rewards "induced lazy behaviors" |
+| WorkForceAgent-R1 (2025), web agent | sparse vs rewards based on text similarity | the similarity rewards were gamed: the model repeated the commonest action to collect partial credit |
+
+None of these reports repeated runs. Read together: partial credit helps
+where full success almost never happens, because otherwise there is nothing
+to learn from; it adds nothing, or costs a little, where full success is
+already common; counting checks equally lets the easy ones dominate; and
+credit for resemblance, as opposed to verified checks, gets gamed. This
+benchmark has both cases at once: of the six tasks run, this model solves two
+every time and one data model never.
+
+The reward is left all-or-nothing, for three reasons. It is the benchmark's
+own score, so the number trained on is the number reported. It cannot be
+collected by copying columns through, which is what a per-column reward pays
+for first. And the comparison that would justify a finer one is out of reach:
+these studies trained on between 14,000 and 800,000 rollouts a run, against
+48 here; two runs of 800 rollouts would cost about $250 (about $155 of Tinker
+and $95 of VM time) and five days, on one task, and would still be one run
+each. What a finer reward would need is known: the share of matching columns
+per data model, still zero for a wrong row count and still behind the Airbyte
+rule, counting only columns that are computed and not copied. The per-column
+result is already logged with every rollout (`columns_matched`), so the
+comparison can be made on saved rollouts before any training is paid for.
+
 What the surrounding loop adds (the Tinker cookbook's defaults): a rollout
 that hits its turn limit is still graded on what it left; one that runs out of
 context, or whose reply cannot be parsed twice in a row, gets -0.1 ungraded.
@@ -161,12 +204,56 @@ The probes can be run again: `scripts/probes/source_probe/` (inside a rollout,
 through `scripts/scripted_rollout.py`), `scripts/vm/cluster_reach.sh` (what
 Airbyte's cluster can reach) and `scripts/snowflake/probe_cross_rollout_access.py`.
 
-A cost of the gateway: a rollout sees whether a sync succeeded but not why it
-failed. The gateway passes on a job's status and refuses Airbyte's job logs
-and schema-discovery requests, which the benchmark's own agent can read with
-the admin login. One training rollout had every sync fail and saw only
-"failed" five times. Letting a rollout read the logs of its own jobs would
-give that feedback back; it has not been built.
+**Why a sync failed.** Airbyte's public API, the one the benchmark points its
+agent at, says that a job failed and nothing more. The reason and the log are
+in Airbyte's internal API, the one its own screens read. The benchmark's agent
+holds the admin login and could ask there; a rollout here could not, because
+the gateway kept the whole internal API closed. In the twelve-step training run two
+rollouts had a sync fail. Both read the job (`GET jobs/<id>`), saw only
+"failed", then tried addresses for a log that Airbyte does not have
+(`jobs/<id>/log`, `jobs/<id>/trace`) and went on changing their configuration
+without knowing what was wrong. One of them failed five syncs and scored 0.
+
+The internal API cannot simply be opened. Airbyte's own description of it
+(267 addresses) shows that it is not only for reading: Airbyte's workers
+report through it. A caller can mark a job as succeeded and write the rows it
+loaded (`jobs/job_success_with_attempt_number`, `attempt/save_stats`), which
+are the records the reward trusts; it answers for every workspace at once
+(`workspaces/list`, `connections/list_all`); and it can register a new
+connector, which Airbyte then runs (`source_definitions/create_custom`). The
+benchmark can leave all of this open because its grader never looks at
+Airbyte and it has one agent per Airbyte.
+
+So the gateway opens four of those addresses and nothing else. Each only
+reads, and each names one job, which must be the rollout's own:
+
+| Address under `/api/v1/` | What Airbyte answers |
+|---|---|
+| `jobs/get_without_logs` | the job and each attempt, with the reason an attempt failed |
+| `jobs/get` | the same with the logs |
+| `jobs/get_debug_info` | the job with the connectors' versions, and the logs |
+| `attempt/get_for_job` | one attempt and its log |
+
+Airbyte's answer is passed on unchanged. The request is not: the gateway
+checks whose job it names and sends on only the fields it checked.
+
+The model never called these addresses by itself (0 of 82 saved rollouts; it
+guessed addresses that do not exist). An engineer would learn where the logs
+are from Airbyte's screen or its website, and a rollout has neither. So each
+rollout's workspace gets one page that is not the benchmark's,
+`documentation/job_logs.md`, next to the benchmark's own page on starting a
+sync. It shows the four requests. This is the only addition to the materials
+the benchmark gives its agent.
+
+Considered and not done: adding the reason to the public answer about a job
+(real Airbyte has no such field, so nothing learned from it carries over), and
+a tool of its own for reading logs (it would exist only in this environment).
+
+Each rollout's saved evidence now also keeps why each attempt failed, and the
+number of failed syncs is logged with the reward (`airbyte_syncs_failed`).
+
+Tested against a stand-in Airbyte (`tests/test_gateway.py`); not yet run
+against the real one, and what a real log holds has not been looked at.
 
 Not closed:
 
@@ -258,7 +345,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (about 320). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (384). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |
@@ -269,6 +356,7 @@ Measured on two training steps of four `human_resources` rollouts each
 | Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
+| A rollout reading why its own sync failed, and the log | against a stand-in Airbyte only: its own job readable, other rollouts' jobs and the rest of the internal API refused. Not yet run on the real stack |
 
 **Does the model learn?** Not visibly, in what could be afforded. Twelve steps
 of four rollouts on the one baseline task with differing outcomes left the
@@ -285,10 +373,32 @@ none of 57 graded rollouts, which caps the task at 0.83, another was right in
 in 13). And 48 rollouts is very little: the cookbook's simplest example trains
 on about 2,000 a step. A data model, or a column, that every rollout misses
 came up on two of the six tasks run (`youtube_analytics` and `amplitude`; the
-one rollout of `address` also missed two columns). Whether that is the model reading the
-description one way or the ground truth being unreachable from the
-description has not been looked into; either way such a task gives the
+one rollout of `address` also missed two columns). Such a task gives the
 optimizer nothing until some rollout gets it right.
+
+For `youtube__video_report` the cause is one column that the task's
+description does not pin down. The description says of
+`video_duration_seconds` only "the total duration of the video in seconds",
+and the source table of videos has a duration column, so every saved rollout
+(12 of 12 conversations) read the duration from there. The benchmark's
+reference does not: in all 452 of its rows that have a duration, the value is
+the average view time divided by the average share of the video watched
+(`average_view_duration_seconds / average_view_duration_percentage * 100`),
+which is why it wobbles from day to day for the same video (2626.0,
+2625.9999999999986). And the table of videos holds almost none of the videos:
+448 of the reference's 454 rows have a duration but no title. So a rollout
+that reads the duration from the table of videos gets an empty value where
+the reference has a number, in nearly every row. Of the 57 graded rollouts,
+15 got every other column of this model right and missed only this one; 12
+also had the two weighted averages wrong; 25 did not aggregate to one row per
+video and day (1000 rows where 454 are expected); 5 had other faults.
+
+This is not a fault of the grading: the comparison is the benchmark's own,
+and the reference is the benchmark's published one. It is a property of the
+task. A rollout can still get there, by noticing that the table of videos is
+nearly empty and working the duration out from the view figures, but nothing
+in the task says so. That a solution written this way scores 1.0 has not been
+run. The columns `amplitude` misses have not been looked into.
 
 The earlier two training steps show that the loop runs on real rewards. They do not show
 learning, and in the first of the two all four rewards were equal, so that
@@ -323,3 +433,14 @@ for, and all 100 run end to end on the simulated stack, which exercises what
 is read from each task's files: its tables, where each must come from, its
 data models and its instruction. But each task needs its sources loaded on
 the VM and has not been tried there.
+
+## References for section 2
+
+- Li et al., "Exploring Pass-Rate Reward in Reinforcement Learning for Code Generation", arXiv 2605.02944
+- Mistral AI, "Magistral", arXiv 2506.10910 (section 7.4.1)
+- Wang et al., "Beyond Binary: Turning Partial Success into Dense Verifiable Rewards for Reinforcement Learning in Code Generation" (VeRPO), arXiv 2601.03525
+- Wei et al., "SWE-RL: Advancing LLM Reasoning via Reinforcement Learning on Open Software Evolution", arXiv 2502.18449 (section 3.6)
+- Pourreza et al., "Reasoning-SQL: Reinforcement Learning with SQL Tailored Partial Rewards for Reasoning-Enhanced Text-to-SQL", arXiv 2503.23157 (table 1)
+- Yao et al., "Arctic-Text2SQL-R1: Simple Rewards, Strong Reasoning in Text-to-SQL", arXiv 2505.20315 (sections 3, 4.2 and 6)
+- "WorkForceAgent-R1: Incentivizing Reasoning Capability in LLM-based Web Agents via Reinforcement Learning", arXiv 2505.22942 (section 5.4)
+- Mehta et al., "Cross-Benchmark Transfer from RL on Agentic Coding Tasks", arXiv 2610.00890 (the smallest training run cited: about 14,000 rollouts)

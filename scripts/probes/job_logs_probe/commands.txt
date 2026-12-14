@@ -1,0 +1,4 @@
+# Run inside a guarded rollout container after one of the rollout's syncs has failed
+# (for example a pipeline whose destination names a database that does not exist).
+# The file under files/ is written to /workspace/elt, like the files of a scripted solution.
+python elt/job_logs_probe.py
