@@ -449,8 +449,25 @@ nearly empty and working the duration out from the view figures, but nothing
 in the task says so. Checked: the data model rebuilt from the task's source
 table, with the duration worked out this way, matches the reference in all 18
 columns under the benchmark's comparison; with the duration left empty, that
-one column fails and the other 17 match. The columns `amplitude` misses have
-not been looked into.
+one column fails and the other 17 match.
+
+The two columns that every `amplitude` rollout misses are the same kind of
+thing, read from the reference and the four saved conversations.
+`user_created_at` is described as "Event_time (UTC) of the user's first
+event". The rollouts computed exactly that, the earliest event time per user.
+The reference instead copies the source column `user_creation_time`, whose own
+description is that same sentence, and for one user of seven the two differ:
+the data holds none of that user's events before December 2021, and the
+source column says April. `unique_event_type_id` is described as a key
+"derived from event_type_id and project_name" made with dbt's helper, and the
+rollouts applied the helper to those two columns of each event. In the
+reference the key is empty for the 6 of 10 events that have no event type,
+which the helper never returns: it gives a key even when a value is missing.
+So the reference made the key per event type and joined it on. (Whether the
+four events that do have a type matched is not known; the rollouts' tables
+were not kept.) In both cases the rollout did what the description says, and
+the reference did something the description does not say. Two of the six
+tasks run on the real stack have a column like this.
 
 The earlier two training steps show that the loop runs on real rewards. They do not show
 learning, and in the first of the two all four rewards were equal, so that
