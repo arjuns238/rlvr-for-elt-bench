@@ -8,6 +8,8 @@
 #   scripts/azure/vm.sh start      start it again
 #   scripts/azure/vm.sh resize <size>   change the VM's size while it is stopped, e.g. Standard_D16s_v4
 #                                       (the disk and everything on it stay as they are)
+#   scripts/azure/vm.sh auto-shutdown <HHMM>   move the daily deallocation to this UTC time, e.g. 1230
+#                                       (for a run that would cross the usual one; put it back afterwards)
 #   scripts/azure/vm.sh allow-ssh  re-point the SSH rule at this machine's current public IP
 #   scripts/azure/vm.sh ssh        open a shell on the VM
 #   scripts/azure/vm.sh status     show power state and public IP
@@ -107,6 +109,12 @@ case "${1:-}" in
     az_ vm start -g "$AZ_RG" -n "$VM_NAME" -o none
     echo "started"
     ;;
+  auto-shutdown)
+    TIME="${2:-$AUTO_SHUTDOWN_UTC}"
+    [[ "$TIME" =~ ^([01][0-9]|2[0-3])[0-5][0-9]$ ]] || { echo "time as HHMM in UTC, e.g. 1230" >&2; exit 1; }
+    az_ vm auto-shutdown -g "$AZ_RG" -n "$VM_NAME" --time "$TIME" -o none
+    echo "the VM is deallocated daily at $TIME UTC (the usual time is $AUTO_SHUTDOWN_UTC)"
+    ;;
   allow-ssh)
     allow_ssh
     ;;
@@ -124,7 +132,7 @@ case "${1:-}" in
     echo "deleted resource group $AZ_RG and everything in it"
     ;;
   *)
-    sed -n '2,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit 1
     ;;
 esac

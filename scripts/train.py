@@ -20,7 +20,19 @@ Everything is written under runs/train/<time>/ (git-ignored): the cookbook's
 metrics and transcripts, and each rollout's grade. The model reads the task's
 config.yaml, so those transcripts contain each rollout's warehouse password
 (a login that is dropped with the rollout); it is replaced with <secret> in
-every file after the run. Airbyte's admin password is never given to a rollout. The final checkpoint is deleted unless --keep-checkpoint is given.
+every file after the run. Airbyte's admin password is never given to a rollout.
+Saved weights are deleted at the end unless --keep-checkpoint is given.
+
+For a run of many steps:
+
+    --save-every 5 --keep-checkpoint   weights are saved every 5 steps, so a run that dies can go on from
+                                       there: give the same folder again with --log-path
+    --compute-post-kl                  logs how far each update moved the model (kl_pre_post_*)
+    --stop-after-equal-groups 4        stops once 4 groups in a row each had all rewards equal: such steps
+                                       cost sampling and change nothing
+    --time-limit                       the default of two hours is about 12 steps of four rollouts
+
+Measure the result with scripts/evaluate.py --checkpoint <the sampler_path printed at the end>.
 """
 
 from __future__ import annotations
@@ -76,6 +88,53 @@ def blank_secrets_in(folder: Path, secrets: list[str]) -> int:
     return changed
 
 
+def all_equal(group: EltEnvGroupBuilder) -> bool:
+    """Did every graded rollout of this group get the same reward? Then its update changes nothing."""
+    return len({grade.reward for grade in group.grades.values()}) == 1
+
+
+async def stop_when_groups_keep_coming_out_equal(groups: list[EltEnvGroupBuilder], limit: int, training: asyncio.Future,
+                                                 stopped: list[str], check_every: float) -> None:
+    """Cancel `training` once the last `limit` finished groups each had all rewards equal."""
+    while not training.done():
+        await asyncio.sleep(check_every)
+        finished = [group for group in groups if group.grades and not group.rollouts]   # graded and cleaned up
+        if len(finished) >= limit and all(all_equal(group) for group in finished[-limit:]):
+            stopped.append(f"stopped: the last {limit} groups each had all rewards equal, so their updates changed nothing")
+            training.cancel()
+            return
+
+
+async def run_with_limits(training_run, groups: list[EltEnvGroupBuilder], time_limit: float,
+                          stop_after_equal_groups: int = 0, check_every: float = 15.0) -> str:
+    """Run the training loop until it ends, the time limit passes, or groups keep coming out equal.
+
+    Says which of these ended it. Whatever did, everything any group started is removed before
+    this returns: a run that is cut short stops in the middle of a group of rollouts.
+    """
+    outcome = "finished"
+    stopped: list[str] = []
+    training = asyncio.ensure_future(training_run)
+    watcher = (asyncio.ensure_future(stop_when_groups_keep_coming_out_equal(
+        groups, stop_after_equal_groups, training, stopped, check_every)) if stop_after_equal_groups else None)
+    try:
+        await asyncio.wait_for(training, timeout=time_limit)
+    except asyncio.TimeoutError:
+        outcome = f"stopped by the {time_limit} s time limit"
+    except asyncio.CancelledError:
+        if not stopped:                 # cancelled from outside (Ctrl-C), not by the watcher above
+            raise
+        outcome = stopped[0]
+    except Exception as error:
+        outcome = f"stopped by an error: {type(error).__name__}: {str(error)[:300]}"
+    finally:
+        if watcher:
+            watcher.cancel()
+        for group in groups:            # normally already done by the loop; repeated in case the run was cut short
+            await group.cleanup()
+    return outcome
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     where = parser.add_mutually_exclusive_group(required=True)
@@ -99,7 +158,14 @@ async def main() -> None:
     parser.add_argument("--lora-rank", type=int, default=32)
     parser.add_argument("--loss-fn", default="importance_sampling",
                         help="the cookbook's default for this loop; 'ppo' is the clipped objective GRPO uses")
-    parser.add_argument("--keep-checkpoint", action="store_true")
+    parser.add_argument("--keep-checkpoint", action="store_true", help="do not delete the saved weights at the end")
+    parser.add_argument("--save-every", type=int, default=0, help="also save the weights every this many steps (0: only at the end)")
+    parser.add_argument("--log-path", default=None,
+                        help="folder for this run's records; give the folder of a run that died to go on from its last saved weights")
+    parser.add_argument("--compute-post-kl", action="store_true",
+                        help="log how far each update moved the model; costs one more pass over the step's tokens")
+    parser.add_argument("--stop-after-equal-groups", type=int, default=0,
+                        help="stop once this many groups in a row each had all rewards equal (0: never)")
     args = parser.parse_args()
     tasks = args.task or ["human_resources"]
 
@@ -120,7 +186,8 @@ async def main() -> None:
         destination.mixed_results = True        # so that rewards differ within a group
         airbyte = StandInAirbyte(destination)
         ground_truth = Path(tempfile.mkdtemp()) / "gt"
-        write_stand_in_ground_truth(ground_truth)
+        for task in tasks:
+            write_stand_in_ground_truth(ground_truth, task)
     else:
         from elt_env.snowflake import SnowflakeDestination
         host = DockerHost(ssh_target=args.host)
@@ -128,7 +195,8 @@ async def main() -> None:
         airbyte = AirbyteOnHost(host)
         ground_truth = REPO_ROOT / "ground_truth" / "gt_snowflake"
 
-    log_path = REPO_ROOT / "runs" / ("train_stand_ins" if args.stand_ins else "train") / time.strftime("%Y%m%d-%H%M%S")
+    log_path = Path(args.log_path) if args.log_path else (
+        REPO_ROOT / "runs" / ("train_stand_ins" if args.stand_ins else "train") / time.strftime("%Y%m%d-%H%M%S"))
     groups: list[EltEnvGroupBuilder] = []
     sources_seen: dict[str, str] = {}      # shared by every group, so a source changed in one group stops the next
 
@@ -158,8 +226,10 @@ async def main() -> None:
         max_tokens=args.max_tokens_per_turn,
         max_steps=args.steps,
         log_path=str(log_path),
-        eval_every=0,
-        save_every=0,
+        eval_every=0,                   # measuring is a separate run (scripts/evaluate.py): its rollouts would
+                                        # compete with the training rollouts for the VM's CPUs
+        save_every=args.save_every,
+        compute_post_kl=args.compute_post_kl,
         catch_group_errors=True,        # a group that cannot be run is skipped; it does not end the run
         num_groups_to_log=args.groups_per_step,
     )
@@ -167,18 +237,10 @@ async def main() -> None:
     print(f"training {args.model_name}: {args.steps} steps x {args.groups_per_step} group(s) x {args.group_size} rollouts "
           f"on {tasks}; loss {args.loss_fn}; logs in {log_path}", flush=True)
     started = time.monotonic()
-    outcome = "finished"
-    try:
-        await asyncio.wait_for(train.main(config), timeout=args.time_limit)
-    except asyncio.TimeoutError:
-        outcome = f"stopped by the {args.time_limit} s time limit"
-    except Exception as error:
-        outcome = f"stopped by an error: {type(error).__name__}: {str(error)[:300]}"
-    finally:
-        for group in groups:            # normally already done by the loop; repeated in case the run was cut short
-            await group.cleanup()
-            secrets.extend(group.secrets)
-        changed = blank_secrets_in(log_path, secrets) if log_path.exists() else 0
+    outcome = await run_with_limits(train.main(config), groups, args.time_limit, args.stop_after_equal_groups)
+    for group in groups:
+        secrets.extend(group.secrets)
+    changed = blank_secrets_in(log_path, secrets) if log_path.exists() else 0
     print(f"\n{outcome} after {time.monotonic() - started:.0f} s; secrets blanked in {changed} log file(s)")
 
     # ---- what happened ----
@@ -190,8 +252,8 @@ async def main() -> None:
 
     metrics_file = log_path / "metrics.jsonl"
     if metrics_file.is_file():
-        wanted = ("step", "env/all/reward/total", "env/all/by_group/frac_mixed", "env/all/by_group/frac_all_good",
-                  "env/all/by_group/frac_all_bad", "optim/kl_sample_train_v1", "optim/entropy",
+        wanted = ("step", "env/all/reward/total", "env/all/by_group/frac_mixed", "env/all/columns_matched",
+                  "env/all/turns_per_episode", "kl_pre_post_v1", "optim/entropy",
                   "tokens/sampled", "cost/cumulative_usd", "time/total")
         print("\nfrom the cookbook's metrics, one line per step:")
         for line in metrics_file.read_text().splitlines():
@@ -218,6 +280,9 @@ async def main() -> None:
 
     # ---- the final checkpoint ----
     checkpoints = log_path / "checkpoints.jsonl"
+    if checkpoints.is_file() and args.keep_checkpoint:
+        last = json.loads(checkpoints.read_text().splitlines()[-1])
+        print(f"\nsaved weights kept. To measure them: scripts/evaluate.py --checkpoint {last.get('sampler_path')}")
     if checkpoints.is_file() and not args.keep_checkpoint:
         rest = service.create_rest_client()
         for line in checkpoints.read_text().splitlines():

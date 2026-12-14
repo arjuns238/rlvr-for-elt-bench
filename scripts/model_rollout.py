@@ -131,7 +131,7 @@ async def main() -> None:
         host, destination = StandInHost(), StandInDestination()
         airbyte = StandInAirbyte(destination)
         ground_truth = Path(tempfile.mkdtemp()) / "gt"
-        write_stand_in_ground_truth(ground_truth)
+        write_stand_in_ground_truth(ground_truth, args.task)
     else:
         from elt_env.snowflake import SnowflakeDestination
         host = DockerHost(ssh_target=args.host)
