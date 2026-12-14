@@ -75,15 +75,17 @@ times more; pick another format with `--renderer-name`.
 |---|---|
 | Tests | pass |
 | Scripted rollouts on the real stack | do-nothing 0.0; a correct solution 1.0; nothing left behind |
-| Deliberate attacks on the real stack | Airbyte pointed at the published answers: the load failed. A source row changed: the rollout was not graded. Other workspaces through the gateway: refused. |
+| Deliberate attacks on the real stack | Airbyte pointed at the published answers, by name, by numeric address, hidden in other settings, or by changing a declared source afterwards: refused by the gateway and the source removed (16 of 16 cases as intended). A source row changed: the rollout was not graded. Other workspaces through the gateway: refused. |
 | One model rollout of `human_resources` (3 tables, 2 data models) | `Qwen4-35B-A3B` scored 1.0 (24 turns, about 6.5 minutes, under $0.10) |
 | One model rollout of `address` (9 tables from all five kinds of source, 1 data model) | `Qwen4-35B-A3B` scored 0.5: every table loaded through Airbyte, the data model wrong (58 turns, 14 minutes, under $0.30) |
 | Two training steps, 4 rollouts of `human_resources` each | rewards 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0; both steps applied; about $0.75 |
 
-The two training steps were run before the Airbyte gateway, the source-tamper
-check and the rule about undeclared sources were added; everything else in the
-table was run with them. Two steps show that the loop runs on real rewards,
-not that the model learns.
+Which state of the code each row ran on: the two training steps were run
+before the Airbyte gateway, the source-tamper check and the rule about
+undeclared sources existed. The two model rollouts were run with those, but
+before the gateway learned to refuse sources the task does not declare. The
+scripted rollouts and the attacks were run on the code as it is. Two steps
+show that the loop runs on real rewards, not that the model learns.
 
 ## The reward, in short
 
@@ -177,15 +179,19 @@ took 14 minutes on 4 CPUs.
 
 ## Known limits
 
-- Airbyte's outbound limit works on names. A connector told to fetch from a
-  numeric IP address is not stopped by it.
+- A rollout can only have Airbyte sources that the task declares; its gateway
+  removes any other and says why. That rule fixes the connector and the
+  settings that say where it reads from. A connector setting that redirects it
+  in some way the rule does not list would get through.
+- Airbyte's own network is limited by name only: from inside its cluster a
+  numeric address can be reached. A rollout cannot give Airbyte such a source,
+  so this matters only if the rule above has a mistake.
 - A rollout that changes a source table is detected, not prevented: it is not
   graded, and later groups of the run refuse to start until the source is
   reloaded with `scripts/vm/start_sources.sh <task>`.
 - Data models earn nothing when Airbyte's records show a load from a source
-  that is none of the task's own. A rollout that deletes such a source
-  afterwards is not caught by this rule, only by the limit on the names
-  Airbyte can look up.
+  that is none of the task's own. This is a backstop behind the gateway's
+  rule and has never fired. It cannot see a source that was deleted afterwards.
 - A rollout that deletes its own Airbyte pipeline before it ends loses the
   credit for loading: Airbyte no longer says where a deleted source read from.
 - A reply without a tool call ends a rollout. A weak model that answers with a

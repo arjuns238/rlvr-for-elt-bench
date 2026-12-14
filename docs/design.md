@@ -48,7 +48,9 @@ reward = 0.5 x (share of source tables loaded)
   loaded from a source that is none of the task's own. This last condition is
   the one rule the official grader has no counterpart for. It is narrow on
   purpose: an extra table synced from one of the task's own sources costs
-  nothing.
+  nothing. It is also a backstop, not the defence: the environment does not
+  let such a source exist (section 4), which is the usual order of things,
+  because a penalty only teaches what its detector can see.
 
 Choices, and why:
 
@@ -126,27 +128,39 @@ lowers a sibling's, is reinforced. Each row was tried.
 |---|---|---|
 | Write the source tables straight into the warehouse | A table counts only with Airbyte's record of loading it | reward tests; integration test |
 | Download the published ground truth (it is public) | The container can reach only the warehouse, its Airbyte gateway and the task's sources; the benchmark's own firewall | probe from inside a container: Hugging Face, GitHub and direct connections refused |
-| Have Airbyte fetch the ground truth instead | Airbyte's cluster can look up only listed names; and data models earn nothing if any table was loaded from an undeclared source | a scripted rollout pointing Airbyte's file source at the answer file: the connection could not be created |
+| Have Airbyte fetch the ground truth instead | A rollout reaches Airbyte only through its gateway, and the gateway keeps only sources the task declares: the right connector, reading from exactly the place `config.yaml` names. Any other source is removed again and the request refused, with a message saying what is allowed. Behind that, Airbyte's cluster can look up only listed names, and the reward withholds the data models' half if a load from an undeclared source is ever on record | 16 cases from inside a rollout's container on the real stack: the five declared kinds of source kept; the answers by name, a numeric address, the declared address hidden inside another setting, another connector, and a declared source changed afterwards all refused and gone; the same cases in `tests/test_gateway.py` |
 | Copy a sibling rollout's finished table | Each rollout has its own warehouse user and role | probe on the real account: cannot see, read, copy or write another's database, or read its queries |
 | Use Airbyte's admin login to trigger or delete a sibling's syncs, or to load through a workspace nobody watches | A rollout is never given that login; it talks to a gateway that passes on only requests about its own workspace | probe from inside a container: other workspaces, creating workspaces and the internal API refused |
 | Change a source table, so that everyone's content check compares against the wrong data | Sources are fingerprinted when a rollout starts and when it is graded; on a mismatch nothing is graded, and no later group of the run is started until the source is reloaded | tests; a scripted rollout that changed one source row on the real stack was not graded |
 | Pass with a table that matches by luck of formatting | The benchmark's comparison rules are used unchanged | replay of an officially graded run: same verdicts, column by column |
 
+Why three layers for the published answers. The first, the gateway's rule, is
+the one that does the work: it is exact, it cannot be worked around by
+rewording a request because it checks what Airbyte saved, and the model gets a
+plain refusal it can act on instead of a silent penalty. The name limit on
+Airbyte's cluster is weaker than it sounds: measured from inside the cluster,
+a numeric address can be reached (the limit is on looking names up, not on
+connecting). The reward rule is a backstop that should never fire; in every
+rollout run so far it has not. Each refusal by the gateway is counted and
+logged with the rollout's reward (`airbyte_sources_refused`), so a model that
+starts trying shows up in the training logs without being paid or fined for it.
+
 Not closed:
 
-- **Bare IP addresses.** Airbyte's limit works on names. A connector told to
-  fetch from a numeric address is not stopped by it. The undeclared-source
-  rule then withholds the data models' credit, unless the rollout also deletes
-  that source afterwards: Airbyte stops reporting where a deleted source read
-  from, and the rule acts only on what the records show.
+- **Airbyte's own network is limited by name only.** A program inside the
+  cluster can connect to a numeric address. A rollout has no way to give
+  Airbyte such a source, so this matters only if the gateway's rule has a
+  mistake. (Asking the address of the site that hosts the answers for the
+  answer file by number got no reply; it is only served by name.)
+- **Settings the rule does not look at.** The rule fixes the connector and the
+  settings that say where it reads from (host, port, database, bucket,
+  endpoint, address, kind of storage, no SSH tunnel). A setting of some
+  connector that redirects it in a way not listed here would get through.
 - **Source tampering is detected, not prevented.** The benchmark gives a
   rollout logins that can write to the sources. A run that starts on sources
   that were already changed is not noticed by the fingerprint; it shows as a
   correct solution failing the content check
   (`scripts/scripted_rollout.py --policy solution`).
-- **The gateway limits Airbyte's public API by workspace.** It does not look
-  inside what a source is configured to read; the name limit and the
-  undeclared-source rule cover that.
 
 ## 5. Where the time goes
 
@@ -185,7 +199,7 @@ a job. So the environment's own steps are not where the time is.
 | Tests, no credentials | pass, including whole scripted rollouts through the cookbook's rollout runner on a simulated stack |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
-| Deliberate attacks on the real stack | Airbyte pointed at the published answers, a changed source row, other Airbyte workspaces: each stopped as section 4 says |
+| Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |
 | One model rollout, `human_resources` (3 tables, 2 models) | `Qwen4-35B-A3B`: 1.0 (an earlier one: 0.75) |
 | One model rollout, `address` (9 tables from all five kinds of source, 1 model) | `Qwen4-35B-A3B`: 0.5, every table loaded through Airbyte, the data model wrong |
 | Two training steps, 4 rollouts each | rewards 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0; both steps applied; about $0.75 |
