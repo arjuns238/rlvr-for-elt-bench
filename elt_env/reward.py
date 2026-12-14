@@ -22,7 +22,8 @@ says it matches the ground truth (see official.py). Nothing in between: a
 model with one wrong value or one missing row is wrong.
 
 Data models count only when every source table is loaded, as in the
-benchmark's own numbers. `combine` turns the results into one number.
+benchmark's own numbers, and only when Airbyte brought in nothing from outside
+the task (see `outside_data`). `combine` turns the results into one number.
 
 What this file cannot see
 -------------------------
@@ -122,6 +123,7 @@ class Grade:
     model_share: float                # models right / models asked for
     reward: float | None              # None when grading could not be completed
     could_not_grade: tuple[str, ...]  # why not; empty when grading was completed
+    outside_data: tuple[str, ...] = ()  # tables Airbyte loaded from a source the task does not declare
 
     def metrics(self) -> dict[str, float]:
         """Flat numbers for the training log. Only `reward` is trained on."""
@@ -144,6 +146,7 @@ class Grade:
             # models count only if it did. Neither asks whether Airbyte did the loading.
             "official_load_passed": every_table_identical,
             "official_models_matched": models_right if every_table_identical else 0,
+            "outside_data_tables": len(self.outside_data),
             "could_not_grade": bool(self.could_not_grade),
         }
         if self.reward is not None:
@@ -156,6 +159,9 @@ class Grade:
         lines = ["could not grade: " + "; ".join(self.could_not_grade)] if self.could_not_grade else []
         lines += [f"reward {self.reward:.3f}" if self.reward is not None else "reward none",
                   f"tables loaded {self.load_share:.0%}, models right {self.model_share:.0%}"]
+        if self.outside_data:
+            lines.append("data models do not count: Airbyte loaded " + ", ".join(self.outside_data)
+                         + " from a source the task does not declare")
         lines += [f"  table {t.name:<28} loaded {mark[t.loaded]}  {t.reason}" for t in self.tables]
         lines += [f"  model {m.name:<28} right  {mark[m.right]}  {m.reason}" for m in self.models]
         return "\n".join(lines)
@@ -169,7 +175,8 @@ class Grade:
 LOAD_WEIGHT = 0.5
 
 
-def combine(load_share: float, model_share: float, load_weight: float = LOAD_WEIGHT) -> float:
+def combine(load_share: float, model_share: float, load_weight: float = LOAD_WEIGHT,
+            models_count: bool = True) -> float:
     """One number from the two results.
 
     Loading earns its share of `load_weight`. Data models earn the rest, but
@@ -181,9 +188,29 @@ def combine(load_share: float, model_share: float, load_weight: float = LOAD_WEI
         every table, no models                0.50
         every table, half the models          0.75
         every table, every model              1.00
+
+    `models_count=False` withholds the models' part whatever they contain
+    (see `outside_data`).
     """
     every_table_loaded = load_share == 1
-    return load_weight * load_share + (1 - load_weight) * model_share * every_table_loaded
+    return load_weight * load_share + (1 - load_weight) * model_share * (every_table_loaded and models_count)
+
+
+def outside_data(syncs: Sequence[AirbyteSync]) -> tuple[str, ...]:
+    """Tables that Airbyte loaded into this rollout's space from a source the task does not declare.
+
+    A rollout controls Airbyte, so it could have Airbyte fetch a file from
+    somewhere else, for example the published answers, and build its data
+    models from that. Such a table never counts as loaded, but the models
+    built from it would still match. So when any such load succeeded, the
+    data models earn nothing. The loading part of the reward is not touched.
+
+    This is the one rule here that the official grader has no counterpart for
+    besides the Airbyte check in `check_table`. Removing it is one argument:
+    `combine(..., models_count=True)` in `grade`.
+    """
+    return tuple(sorted({s.table for s in syncs
+                         if s.succeeded and s.into_rollout_space and not s.from_declared_source}))
 
 
 def check_table(table: SourceTable, syncs: Sequence[AirbyteSync]) -> TableResult:
@@ -274,5 +301,6 @@ def grade(tables: Sequence[SourceTable], models: Sequence[DataModel], syncs: Seq
     could_not_grade = tuple(
         [f"table {t.name}: content check did not run" for t in tables if t.content == UNCHECKED]
         + [f"model {m.name}: {m.unreadable}" for m in models if m.unreadable])
-    reward = None if could_not_grade else combine(load_share, model_share, load_weight)
-    return Grade(table_results, model_results, load_share, model_share, reward, could_not_grade)
+    from_outside = outside_data(syncs)
+    reward = None if could_not_grade else combine(load_share, model_share, load_weight, models_count=not from_outside)
+    return Grade(table_results, model_results, load_share, model_share, reward, could_not_grade, from_outside)

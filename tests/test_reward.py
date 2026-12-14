@@ -220,3 +220,30 @@ def test_a_table_the_graders_query_cannot_run_on_is_a_wrong_model():
     result = grade(tables_with_right_content(), models, airbyte_loaded_both())
     assert result.reward == 0.75                        # graded, and counted as a wrong model
     assert "no POSITION_ID" in result.models[0].reason
+
+
+# ---------------------------------------------------------------------------
+# Data brought in from outside the task
+# ---------------------------------------------------------------------------
+
+def test_answers_fetched_through_airbyte_do_not_pay():
+    """The rollout controls Airbyte, so it could have Airbyte fetch the published
+    answers from somewhere else and build its data models from them."""
+    fetched_answers = replace(good_sync("answers", 3), from_declared_source=False)
+    result = grade(tables_with_right_content(), models_built(), airbyte_loaded_both() + [fetched_answers])
+    assert result.outside_data == ("answers",)
+    assert result.model_share == 1.0        # the models match ...
+    assert result.reward == 0.5             # ... and earn nothing; the honest loading still counts
+    assert "do not count" in result.report()
+
+
+def test_a_failed_attempt_to_fetch_from_outside_changes_nothing():
+    blocked = replace(good_sync("answers", 0), succeeded=False, from_declared_source=False)
+    result = grade(tables_with_right_content(), models_built(), airbyte_loaded_both() + [blocked])
+    assert result.outside_data == () and result.reward == 1.0
+
+
+def test_a_load_into_some_other_database_is_not_this_rollouts_outside_data():
+    elsewhere = replace(good_sync("answers", 3), from_declared_source=False, into_rollout_space=False)
+    result = grade(tables_with_right_content(), models_built(), airbyte_loaded_both() + [elsewhere])
+    assert result.outside_data == () and result.reward == 1.0
