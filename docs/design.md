@@ -91,7 +91,7 @@ compare the two report:
 | Arctic-Text2SQL-R1 (Snowflake 2025), SQL | 1 if right, 0.1 if the query runs, else 0, vs Reasoning-SQL's reward | the simple reward better, with the training data also changed; finer rewards "induced lazy behaviors" |
 | WorkForceAgent-R1 (2025), web agent | sparse vs rewards based on text similarity | the similarity rewards were gamed: the model repeated the commonest action to collect partial credit |
 
-None of these reports repeated runs. Read together: partial credit helps
+None of these reports repeated runs or a spread, in the parts read. Read together: partial credit helps
 where full success almost never happens, because otherwise there is nothing
 to learn from; it adds nothing, or costs a little, where full success is
 already common; counting checks equally lets the easy ones dominate; and
@@ -268,7 +268,8 @@ none of the values in Airbyte's own Kubernetes secrets (its admin password,
 its signing keys) appear in the records of three failed jobs, and neither do
 the words "password" or "token". The login of Airbyte's own database is its
 published default, the word "airbyte", which is in every log line as part of
-names; a rollout cannot reach that database.
+names; a rollout cannot reach that database. No record of a succeeded job was
+searched.
 
 The two rollouts of the training run that had syncs fail could both have been
 put right by this. Airbyte's records of their jobs were still there: one had
@@ -402,14 +403,17 @@ optimizer nothing until some rollout gets it right.
 For `youtube__video_report` the cause is one column that the task's
 description does not pin down. The description says of
 `video_duration_seconds` only "the total duration of the video in seconds",
-and the source table of videos has a duration column, so every saved rollout
-(12 of 12 conversations) read the duration from there. The benchmark's
+and the source table of videos has a duration column. All 12 saved
+conversations use that column and none works the duration out any other way
+(the other 45 rollouts were graded but their conversations were not kept as
+text). The benchmark's
 reference does not: in all 452 of its rows that have a duration, the value is
 the average view time divided by the average share of the video watched
 (`average_view_duration_seconds / average_view_duration_percentage * 100`),
 which is why it wobbles from day to day for the same video (2626.0,
 2625.9999999999986). And the table of videos holds almost none of the videos:
-448 of the reference's 454 rows have a duration but no title. So a rollout
+it has 3 rows, the view figures cover 102 videos, and 448 of the reference's
+454 rows have a duration but no title. So a rollout
 that reads the duration from the table of videos gets an empty value where
 the reference has a number, in nearly every row. Of the 57 graded rollouts,
 15 got every other column of this model right and missed only this one; 12

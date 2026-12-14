@@ -146,9 +146,9 @@ learning, on the one task of the baseline whose rollouts ended differently:
   (`youtube__video_report`) was right in none of 57 graded rollouts, before,
   during or after training, which caps the task at 0.83. The cause is one
   column the task's description does not pin down: the reference works the
-  video's duration out from the view figures, and every rollout read it from
-  the table of videos, which holds almost none of them (`docs/design.md`,
-  section 6). A second was right in
+  video's duration out from the view figures, and the rollouts whose
+  conversations were kept (12) all read it from the table of videos, which
+  holds 3 of the 102 videos (`docs/design.md`, section 6). A second was right in
   53 of 57. Almost all the difference between rollouts came from the third,
   right in 13 of 57.
 - **48 rollouts is very little.** The cookbook's simplest example trains on
