@@ -1,0 +1,2 @@
+# Run inside a guarded rollout container of the task address.
+python elt/source_probe.py

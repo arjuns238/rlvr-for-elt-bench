@@ -91,6 +91,18 @@ In the first step all four rewards were equal, so that update carried no
 signal; the second step's group was mixed. The one 0.75 was a data model with
 a column missing.
 
+The attacks can be run again. From the laptop, 16 cases against a rollout's
+Airbyte gateway, from inside its container (the last line printed says how many
+went as intended):
+
+```bash
+uv run --extra snowflake python scripts/scripted_rollout.py --host azureuser@<vm address> --task address \
+    --policy solution --solution-dir scripts/probes/source_probe/files --commands-file scripts/probes/source_probe/commands.txt
+```
+
+On the VM, `bash ~/elt-env/scripts/vm/cluster_reach.sh` shows what Airbyte's own
+cluster can reach.
+
 ## The reward, in short
 
 ```

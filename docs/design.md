@@ -3,7 +3,7 @@
 This is the design of the environment in this repository: what a rollout is,
 how it is rewarded, how the pieces fit together, which ways of cheating were
 found and closed, and where the time goes. Numbers are from runs on
-2026-12-13 unless marked as estimates. The README has the commands.
+2026-12-13 and 14 unless marked as estimates. The README has the commands.
 
 ## 1. The task
 
@@ -111,9 +111,10 @@ not the rollout was graded.
 destination and asks it eight things (`elt_env/destination.py`): make and drop
 a rollout's private space, list the ones that exist, what to write into the
 task's config for it, whether an Airbyte destination points at it, the
-warehouse's addresses, the content check, and reading one data model. Another warehouse is one more file
-with those methods. The isolation rule (one rollout cannot reach another's
-space) is stated there once and checked by a probe each warehouse has to pass.
+warehouse's addresses, the content check, and reading one data model. Another
+warehouse is one more file with those methods. The isolation rule (one rollout
+cannot reach another's space) is stated there once and checked by a probe each
+warehouse has to pass.
 
 **Why the trainer runs on the laptop.** Grading needs the ground truth and a
 login that can create and drop databases. Neither is on the VM, where
@@ -128,22 +129,34 @@ lowers a sibling's, is reinforced. Each row was tried.
 |---|---|---|
 | Write the source tables straight into the warehouse | A table counts only with Airbyte's record of loading it | reward tests; integration test |
 | Download the published ground truth (it is public) | The container can reach only the warehouse, its Airbyte gateway and the task's sources; the benchmark's own firewall | probe from inside a container: Hugging Face, GitHub and direct connections refused |
-| Have Airbyte fetch the ground truth instead | A rollout reaches Airbyte only through its gateway, and the gateway keeps only sources the task declares: the right connector, reading from exactly the place `config.yaml` names. Any other source is removed again and the request refused, with a message saying what is allowed. Behind that, Airbyte's cluster can look up only listed names, and the reward withholds the data models' half if a load from an undeclared source is ever on record | 16 cases from inside a rollout's container on the real stack: the five declared kinds of source kept; the answers by name, a numeric address, the declared address hidden inside another setting, another connector, and a declared source changed afterwards all refused and gone; the same cases in `tests/test_gateway.py` |
+| Have Airbyte fetch the ground truth instead | The rollout's Airbyte gateway keeps only sources the task declares and removes any other; behind it, a limit on the names Airbyte can look up, and a backstop rule in the reward (see below) | 16 cases from inside a rollout's container on the real stack, all as intended; the same cases in `tests/test_gateway.py` |
 | Copy a sibling rollout's finished table | Each rollout has its own warehouse user and role | probe on the real account: cannot see, read, copy or write another's database, or read its queries |
 | Use Airbyte's admin login to trigger or delete a sibling's syncs, or to load through a workspace nobody watches | A rollout is never given that login; it talks to a gateway that passes on only requests about its own workspace | probe from inside a container: other workspaces, creating workspaces and the internal API refused |
 | Change a source table, so that everyone's content check compares against the wrong data | Sources are fingerprinted when a rollout starts and when it is graded; on a mismatch nothing is graded, and no later group of the run is started until the source is reloaded | tests; a scripted rollout that changed one source row on the real stack was not graded |
 | Pass with a table that matches by luck of formatting | The benchmark's comparison rules are used unchanged | replay of an officially graded run: same verdicts, column by column |
 
-Why three layers for the published answers. The first, the gateway's rule, is
-the one that does the work: it is exact, it cannot be worked around by
-rewording a request because it checks what Airbyte saved, and the model gets a
-plain refusal it can act on instead of a silent penalty. The name limit on
+The published answers get three layers. A rollout controls Airbyte, and
+Airbyte reads whatever a source is pointed at, so the first layer is on the
+one door a rollout has to Airbyte. The gateway is told which sources the task
+declares: the connector, and the exact values of the settings that say where
+it reads from. After every request that creates or changes a source it reads
+what Airbyte saved and removes anything else. This is the layer that does the
+work: it is exact, rewording a request does not get around it, and the model
+gets a plain refusal that says what is allowed instead of a silent penalty.
+The 16 cases: the five kinds of declared source are kept; the answers by name,
+a numeric address, the declared address hidden inside another setting, another
+machine or endpoint, a connector the task does not use, and a declared source
+changed afterwards are refused and gone. The name limit on
 Airbyte's cluster is weaker than it sounds: measured from inside the cluster,
 a numeric address can be reached (the limit is on looking names up, not on
 connecting). The reward rule is a backstop that should never fire; in every
 rollout run so far it has not. Each refusal by the gateway is counted and
 logged with the rollout's reward (`airbyte_sources_refused`), so a model that
 starts trying shows up in the training logs without being paid or fined for it.
+
+The probes can be run again: `scripts/probes/source_probe/` (inside a rollout,
+through `scripts/scripted_rollout.py`), `scripts/vm/cluster_reach.sh` (what
+Airbyte's cluster can reach) and `scripts/snowflake/probe_cross_rollout_access.py`.
 
 Not closed:
 
@@ -180,7 +193,8 @@ a job. So the environment's own steps are not where the time is.
 - **Rollouts run side by side**, and a training step then takes about as long
   as one rollout. This is bounded by CPU: four at once on 4 CPUs took 15 to 18
   minutes each and one correct solution was cut off by a time limit; on 16
-  CPUs four at once took the same five and a half minutes as one alone.
+  CPUs four scripted rollouts at once took the same five and a half minutes as
+  one alone, and a training step of four model rollouts took about ten minutes.
 - **A rollout that outlives its time limit is dropped**, not scored, and each
   rollout's sync durations are logged so an overloaded run can be recognised.
 - **Token cost is small if the conversation is trained on once.** That depends
@@ -206,11 +220,13 @@ a job. So the environment's own steps are not where the time is.
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
 
 Two training steps show that the loop runs on real rewards. They do not show
-learning. On the smallest task the larger model is near the ceiling and the
+learning, and in the first of the two all four rewards were equal, so that
+update carried no signal. On the smallest task the larger model is near the ceiling and the
 small one near the floor. The one harder task tried so far points at where
 the signal is: the larger model loaded everything and got the transformation
 wrong. Whether that holds needs baseline rollouts on more tasks.
 
 Two of the 100 tasks have been run. The other 98 use the same five kinds of
-source, all of which the Airbyte check has now been verified for, but each
-needs its sources loaded on the VM and has not been tried.
+source, all of which the Airbyte check has been verified for, and a test
+checks that every graded table of every task has a source it must come from.
+But each task needs its sources loaded on the VM and has not been tried.
