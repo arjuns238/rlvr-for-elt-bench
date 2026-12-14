@@ -1,0 +1,342 @@
+"""The ELT-Bench environment: one task, one group of rollouts.
+
+The episode loop itself is the Tinker cookbook's (`build_agent_tool_env`): it
+shows the model the task, runs the tool calls the model makes, and at the end
+calls a reward function once. This file supplies what is specific to ELT-Bench:
+
+  setting up   each rollout gets its own warehouse database, its own Airbyte
+               workspace and its own container (`_start_rollout`)
+  the tool     one bash tool that runs in that container (`BashTool`)
+  the reward   collect the evidence the rollout left behind and hand it to
+               reward.grade (`_reward_function`)
+  cleaning up  remove all three again, whether or not the rollout was graded
+               (`cleanup`)
+
+`EltEnvGroupBuilder` is modelled on the cookbook's `HarborEnvGroupBuilder`
+(tinker_cookbook/recipes/harbor_rl/harbor_env.py). That one cannot be used as
+it is: it grades by running a test script inside the rollout's own container,
+and here the grader must stay outside, because it holds the ground truth.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Annotated
+
+from tinker_cookbook import model_info, tokenizer_utils
+from tinker_cookbook.renderers import get_renderer
+from tinker_cookbook.renderers.base import Message
+from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy
+from tinker_cookbook.rl.rollout_presets import RolloutConfig
+from tinker_cookbook.rl.rollout_strategy import MinViableGroup, RolloutStrategy
+from tinker_cookbook.rl.types import Env, EnvGroupBuilder
+from tinker_cookbook.tool_use import ToolResult, build_agent_tool_env, simple_tool_result, tool
+
+from elt_env import official
+from elt_env.airbyte import AirbyteOnHost, declared_sources, sync_seconds, syncs_from_evidence, without_secrets
+from elt_env.destination import Destination, RolloutLogin
+from elt_env.reward import CandidateProblem, DataModel, Grade, grade
+from elt_env.sandbox import DockerHost, DockerSandbox, shorten
+
+logger = logging.getLogger(__name__)
+
+AGENT_IMAGE = "elt-swe"                      # the benchmark's own image for agents
+SOURCE_NETWORK = "elt-docker_elt_network"    # the Docker network of the task's source databases
+WORKDIR = "/workspace"
+
+TOOL_PARAGRAPH = """TOOL USAGE:
+  - bash: run a shell command in the container (cwd = `{workdir}`). All commands — terraform, dbt, python, psql, etc. — run here, and files are read and written with shell commands too. A command is stopped after {command_timeout} seconds.
+
+Each reply should say briefly what you are going to do next and then make one tool call. A reply without a tool call ends the task, so only do that when the pipeline is finished or you give up."""
+
+
+class GradingFailed(RuntimeError):
+    """The evidence for a rollout could not be collected.
+
+    Raised instead of returning a reward, so the cookbook's rollout strategy
+    retries or drops the rollout. A zero here would be trained on as if the
+    rollout had failed the task.
+    """
+
+
+class BashTool:
+    """The one tool a rollout has: run a shell command in its container."""
+
+    def __init__(self, sandbox: DockerSandbox, command_timeout: int, max_output_chars: int = 16_000):
+        self._sandbox = sandbox
+        self._command_timeout = command_timeout
+        self._max_output_chars = max_output_chars
+
+    @tool
+    async def bash(self, command: Annotated[str, "The bash command to execute."]) -> ToolResult:
+        """Run a bash command in the task's container. The working directory is /workspace."""
+        result = await self._sandbox.run_command(command, timeout=self._command_timeout)
+        return simple_tool_result(json.dumps({
+            "exit_code": result.exit_code,
+            "stdout": shorten(result.stdout, self._max_output_chars),
+            "stderr": shorten(result.stderr, self._max_output_chars),
+        }))
+
+
+@dataclass
+class Rollout:
+    """What one rollout owns. Filled in as each piece is created, so that
+    cleanup can remove exactly what exists if setting up stops half way."""
+    rollout_id: str
+    database: str
+    login: RolloutLogin | None = None      # set once the database and its login exist
+    sources_at_start: str = ""             # fingerprint of the task's sources when the rollout began
+    api_connector: str = ""                # id of the benchmark's API connector in this rollout's Airbyte workspace
+    airbyte_workspace: str | None = None
+    sandbox: DockerSandbox | None = None
+
+
+class EltEnvGroupBuilder(EnvGroupBuilder):
+    """Builds `group_size` rollouts of one ELT-Bench task."""
+
+    def __init__(
+        self,
+        task: str,
+        group_size: int,
+        model_name: str,
+        host: DockerHost,
+        destination: Destination,           # e.g. elt_env.snowflake.SnowflakeDestination
+        airbyte: AirbyteOnHost,
+        ground_truth_dir: Path,             # holds <task>/<model>.csv for this warehouse
+        renderer_name: str | None = None,
+        max_turns: int = 60,
+        command_timeout: int = 600,
+        max_trajectory_tokens: int | None = None,
+        max_generation_tokens: int | None = None,
+        parse_error_policy: ParseErrorPolicy | None = None,    # None: one unparseable tool call ends the rollout
+        rollout_time_limit: float | None = None,   # seconds; a rollout still running then is dropped from its group
+        host_scripts: str = "elt-env/scripts/vm",   # relative to the login's home folder on the host
+        records_dir: Path | None = None,    # where to save each rollout's grade and Airbyte's records
+        restricted_network: bool = True,    # the container's internet access is closed (start_agent_container.sh)
+    ):
+        self.task = task
+        self.group_size = group_size
+        self.model_name = model_name
+        self.host = host
+        self.destination = destination
+        self.airbyte = airbyte
+        self.ground_truth_dir = Path(ground_truth_dir)
+        self.renderer_name = renderer_name
+        self.max_turns = max_turns
+        self.command_timeout = command_timeout
+        self.max_trajectory_tokens = max_trajectory_tokens
+        self.max_generation_tokens = max_generation_tokens
+        self.parse_error_policy = parse_error_policy
+        self.rollout_time_limit = rollout_time_limit
+        self.host_scripts = host_scripts
+        self.records_dir = Path(records_dir) if records_dir else None
+        self.restricted_network = restricted_network
+        # Every rollout this builder ever started. The cookbook calls make_envs
+        # again when it retries a failed rollout, so this list only grows, and
+        # cleanup goes through all of it.
+        self.rollouts: list[Rollout] = []
+        self.grades: dict[str, Grade] = {}
+        self.extra_metrics: dict[str, dict[str, float]] = {}    # per rollout: numbers logged next to the grade
+        # Every warehouse password handed to a rollout, so that callers can blank
+        # them out of transcripts. The logins themselves are dropped in cleanup.
+        self.secrets: list[str] = []
+
+    # ---- setting up -------------------------------------------------------
+
+    async def make_envs(self) -> Sequence[Env]:
+        tokenizer = tokenizer_utils.get_tokenizer(self.model_name)
+        renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(self.model_name)
+        renderer = get_renderer(renderer_name, tokenizer)
+
+        envs = []
+        for _ in range(self.group_size):
+            rollout = await self._start_rollout()
+            bash_tool = BashTool(rollout.sandbox, self.command_timeout)
+            envs.append(build_agent_tool_env(
+                renderer=renderer,
+                tools=[bash_tool.bash],
+                initial_messages=self._initial_messages(rollout, renderer, bash_tool),
+                reward_fn=self._reward_function(rollout),
+                max_turns=self.max_turns,
+                max_trajectory_tokens=self.max_trajectory_tokens,
+                max_generation_tokens=self.max_generation_tokens,
+                # A model may put several commands in one reply. They share one
+                # shell and one set of files, so they run one after another in
+                # the order given, not side by side (the cookbook's default).
+                rollout_config=RolloutConfig(parse_errors=self.parse_error_policy, tool_execution="sequential"),
+            ))
+        return envs
+
+    async def _start_rollout(self) -> Rollout:
+        unique = uuid.uuid4().hex[:8]
+        rollout = Rollout(rollout_id=f"{self.task}-{unique}", database=f"ELT_ROLLOUT_{unique}".upper())
+        self.rollouts.append(rollout)       # recorded first, so cleanup knows about it whatever happens next
+
+        rollout.sources_at_start = await self._source_fingerprint()
+        rollout.login = await asyncio.to_thread(self.destination.create_rollout_space, rollout.database, self.task)
+        self.secrets.append(rollout.login.password)
+        rollout.airbyte_workspace = await self.airbyte.create_workspace(rollout.rollout_id)
+
+        # The script copies the task's files into a fresh folder, writes this
+        # rollout's values into its config.yaml (the warehouse says which: its
+        # database and login; plus the rollout's Airbyte workspace), and starts
+        # the container with only that folder mounted. The values go over
+        # standard input: command-line arguments show up in process lists.
+        request = {
+            "destination": self.destination.name,
+            "config": {**self.destination.agent_config(rollout.database, self.task, rollout.login),
+                       "Airbyte": {"config": {"workspace_id": rollout.airbyte_workspace}}},
+        }
+        started = await self.host.run(
+            ["bash", f"{self.host_scripts}/start_agent_container.sh", rollout.rollout_id, self.task],
+            stdin=json.dumps(request).encode(), timeout=300)
+        if started.exit_code != 0:
+            raise RuntimeError(f"could not start the container for {rollout.rollout_id}: {started.stderr[-500:]}")
+        with contextlib.suppress(ValueError, IndexError):   # the script's last line describes the set-up
+            rollout.api_connector = json.loads(started.stdout.strip().splitlines()[-1]).get("api_connector", "")
+        rollout.sandbox = DockerSandbox(self.host, container=f"agent-{rollout.rollout_id}", workdir=WORKDIR)
+        return rollout
+
+    def _initial_messages(self, rollout: Rollout, renderer, bash_tool: BashTool) -> list[Message]:
+        """The benchmark's own system prompt and task instruction, plus a
+        description of the one tool a rollout has here."""
+        system_prompt = (
+            official.system_prompt_intro(self.destination.name, container=rollout.sandbox.container,
+                                         image=AGENT_IMAGE, network=SOURCE_NETWORK, workdir=WORKDIR)
+            + "\n\n" + TOOL_PARAGRAPH.format(workdir=WORKDIR, command_timeout=self.command_timeout))
+        if self.restricted_network:
+            # The benchmark's own words on what cannot be reached and what is installed instead.
+            system_prompt += "\n\n" + official.network_instruction()
+        prefix = renderer.create_conversation_prefix_with_tools(
+            tools=[bash_tool.bash.to_spec()], system_prompt=system_prompt)
+        return prefix + [{"role": "user", "content": official.task_instruction(self.task, self.destination.name)}]
+
+    # ---- the reward -------------------------------------------------------
+
+    def _reward_function(self, rollout: Rollout):
+        """The function the cookbook's loop calls once, when the rollout ends."""
+
+        async def reward(history: list[Message]) -> tuple[float, dict[str, float]]:
+            result = await self.collect_and_grade(rollout)
+            if result.reward is None:
+                raise GradingFailed(f"{rollout.rollout_id}: " + "; ".join(result.could_not_grade))
+            return result.reward, {**result.metrics(), **self.extra_metrics.get(rollout.rollout_id, {})}
+
+        return reward
+
+    async def collect_and_grade(self, rollout: Rollout) -> Grade:
+        """Collect what the rollout left behind and score it. Changes nothing."""
+        # Rollouts of a task read the same source databases. If one of them changed
+        # a source, every content check after that is against the wrong data.
+        if await self._source_fingerprint() != rollout.sources_at_start:
+            raise GradingFailed(f"a source of {self.task} changed while {rollout.rollout_id} was running; "
+                                "reload it (scripts/vm/start_sources.sh) before the next group")
+
+        tables = await asyncio.to_thread(self.destination.check_source_tables, rollout.database, self.task, rollout.login)
+
+        evidence = await self.airbyte.evidence(rollout.airbyte_workspace)
+        declared = declared_sources(official.task_config(self.task, self.destination.name), rollout.api_connector)
+        syncs = syncs_from_evidence(
+            evidence, lambda settings: self.destination.wrote_into(settings, rollout.database), declared)
+
+        models = []
+        for name, gold in official.ground_truth_models(self.ground_truth_dir / self.task).items():
+            candidate = unreadable = problem = None
+            try:
+                candidate = await asyncio.to_thread(self.destination.fetch_data_model, rollout.database, self.task, name)
+            except CandidateProblem as error:       # the rollout's table is at fault: a wrong model
+                problem = str(error)
+            except Exception as error:              # anything else: the grading is at fault
+                unreadable = f"{type(error).__name__}: {error}"
+            models.append(DataModel(name, tuple(official.sort_keys(self.task, name)), gold, candidate, unreadable, problem))
+        if not models:
+            raise GradingFailed(f"no ground truth for {self.task} under {self.ground_truth_dir}")
+
+        result = grade(tables, models, syncs)
+        self.grades[rollout.rollout_id] = result
+        durations = sync_seconds(evidence)
+        self.extra_metrics[rollout.rollout_id] = {
+            "airbyte_syncs": float(len(durations)),
+            "airbyte_sync_seconds_max": max(durations, default=0.0),
+        }
+        if self.records_dir:
+            folder = self.records_dir / rollout.rollout_id
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "grade.txt").write_text(result.report() + "\n")
+            (folder / "metrics.json").write_text(json.dumps(
+                {**result.metrics(), **self.extra_metrics[rollout.rollout_id]}, indent=2) + "\n")
+            (folder / "airbyte_evidence.json").write_text(json.dumps(without_secrets(evidence), indent=2) + "\n")
+            await self._save_network_record(rollout)
+        return result
+
+    async def _source_fingerprint(self) -> str:
+        """A fingerprint of the task's source data as it is right now (scripts/vm/source_fingerprint.py)."""
+        result = await self.host.run(
+            ["elt-venv/bin/python", f"{self.host_scripts}/source_fingerprint.py", self.task], timeout=120)
+        if result.exit_code != 0:
+            raise GradingFailed(f"could not fingerprint the sources of {self.task}: {result.stderr.strip()[-200:]}")
+        return result.stdout.strip()
+
+    async def _save_network_record(self, rollout: Rollout) -> None:
+        """Keep the guard's records for this rollout: what the container was
+        allowed to reach and every connection it tried, and every request it
+        made to Airbyte through its gateway, allowed or refused."""
+        if not self.records_dir or not self.restricted_network:
+            return
+        for name in ("network_policy.json", "airbyte_requests.json"):
+            record = await self.host.run(["cat", f"rollouts/{rollout.rollout_id}/guard/{name}"], timeout=60)
+            if record.exit_code == 0 and record.stdout.strip():
+                folder = self.records_dir / rollout.rollout_id
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / name).write_text(record.stdout)
+
+    # ---- cleaning up ------------------------------------------------------
+
+    async def cleanup(self) -> None:
+        """Remove everything every rollout of this builder owns.
+
+        Called by the cookbook after the group finishes, fails or is
+        cancelled. It does not depend on grading having happened, and it never
+        raises: each step is tried on its own and a failure is only logged.
+        """
+        for rollout in self.rollouts:
+            await self._try(f"keep the network record of {rollout.rollout_id}", self._save_network_record(rollout))
+            await self._try(f"remove container and files of {rollout.rollout_id}", self._remove_on_host(rollout))
+            if rollout.airbyte_workspace:
+                await self._try(f"remove Airbyte workspace of {rollout.rollout_id}",
+                                self.airbyte.delete_workspace(rollout.airbyte_workspace))
+            if rollout.login is not None:
+                await self._try(f"drop database and login of {rollout.rollout_id}",
+                                asyncio.to_thread(self.destination.drop_rollout_space, rollout.database))
+        self.rollouts.clear()
+
+    async def _remove_on_host(self, rollout: Rollout) -> None:
+        removed = await self.host.run(["bash", f"{self.host_scripts}/remove_rollout.sh", rollout.rollout_id], timeout=120)
+        if removed.exit_code != 0:
+            raise RuntimeError(removed.stderr.strip()[-300:])
+
+    @staticmethod
+    async def _try(what: str, step) -> None:
+        try:
+            await step
+        except Exception as error:
+            logger.warning("cleanup: could not %s: %s", what, error)
+
+    def rollout_strategy(self) -> RolloutStrategy:
+        """A rollout that fails (for example its grading could not be done) or
+        runs past the time limit is dropped, and the group still trains if at
+        least two rollouts finished. Nothing is retried: the cookbook retries
+        by asking for a whole new group, which here would start a database, an
+        Airbyte workspace and a container for every member just to use one."""
+        return MinViableGroup(min_successful=min(2, self.group_size), max_retries=0,
+                              per_rollout_timeout=self.rollout_time_limit)
+
+    def logging_tags(self) -> list[str]:
+        return ["elt_bench", self.task]

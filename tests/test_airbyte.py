@@ -1,0 +1,233 @@
+"""Turning Airbyte's records into the sync records the reward reads.
+
+The first group of tests uses a made-up answer in the shape Airbyte really
+returns. The second group replays answers saved from the real Airbyte on the
+VM; those files are kept out of git, so on a fresh clone that group is skipped.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from elt_env import official
+from elt_env.airbyte import declared_sources, sync_seconds, syncs_from_evidence, without_secrets
+from elt_env.reward import AirbyteSync
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+DATABASE = "ELT_ROLLOUT_1234ABCD"
+
+
+@pytest.fixture(scope="module")
+def declared() -> dict[str, tuple[str, ...]]:
+    """What the human_resources task declares, read from the ELT-Bench checkout."""
+    return declared_sources(official.task_config("human_resources", "snowflake"))
+
+POSTGRES = {"sourceId": "s-postgres", "sourceType": "postgres", "configuration": {
+    "host": "elt-postgres", "port": 5432, "database": "human_resources", "username": "postgres", "password": "**********"}}
+S3 = {"sourceId": "s-s3", "sourceType": "s3", "configuration": {
+    "bucket": "human-resources-bucket", "endpoint": "http://elt-localstack:4566", "aws_secret_access_key": "**********"}}
+FILE = {"sourceId": "s-file", "sourceType": "file", "configuration": {
+    "url": "https://drive.google.com/uc?export=download&id=17wON2HjWGNaHvh9zw3edOHOAoqgvyq40", "format": "csv"}}
+SNOWFLAKE = {"destinationId": "d-snowflake", "destinationType": "snowflake", "configuration": {
+    "host": "account.snowflakecomputing.com", "database": DATABASE, "schema": "human_resources",
+    "credentials": {"password": "**********"}}}
+
+
+def job(number: int, connection: str, status: str, table: str | None, rows: int = 0) -> dict:
+    stats = [{"streamName": table, "stats": {"recordsCommitted": rows}}] if table else None
+    return {"job": {"id": number, "configType": "sync", "configId": connection, "status": status},
+            "attempts": [{"attempt": {"id": 0, "status": status, "streamStats": stats}}]}
+
+
+def evidence() -> dict:
+    """One good sync for each of the task's three tables."""
+    return {
+        "connections": [
+            {"connectionId": "c-employee", "sourceId": "s-postgres", "destinationId": "d-snowflake", "status": "active"},
+            {"connectionId": "c-position", "sourceId": "s-s3", "destinationId": "d-snowflake", "status": "active"},
+            {"connectionId": "c-location", "sourceId": "s-file", "destinationId": "d-snowflake", "status": "active"},
+        ],
+        "sources": [copy.deepcopy(POSTGRES), copy.deepcopy(S3), copy.deepcopy(FILE)],
+        "destinations": [copy.deepcopy(SNOWFLAKE)],
+        "jobs": [],
+        "job_details": [job(1, "c-employee", "succeeded", "employee", 25),
+                        job(2, "c-position", "succeeded", "position", 4),
+                        job(3, "c-location", "succeeded", "location", 8)],
+    }
+
+
+def into(database: str):
+    """The warehouse's answer to "does this Airbyte destination write into that database?" (as Snowflake's does)."""
+    return lambda settings: str((settings or {}).get("database", "")).upper() == database.upper()
+
+
+def by_table(syncs: list[AirbyteSync]) -> dict[str, AirbyteSync]:
+    return {sync.table: sync for sync in syncs}
+
+
+# ---------------------------------------------------------------------------
+# What a task declares
+# ---------------------------------------------------------------------------
+
+def test_each_table_is_tied_to_the_source_the_task_lists_it_under(declared):
+    assert declared == {
+        "employee": ("elt-postgres", "human_resources"),
+        "position": ("human-resources-bucket", "http://elt-localstack:4566"),
+        "location": ("https://drive.google.com/uc?export=download&id=17wON2HjWGNaHvh9zw3edOHOAoqgvyq40",),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Reading Airbyte's answer (made-up, in the real shape)
+# ---------------------------------------------------------------------------
+
+def test_a_good_load_gives_one_valid_record_per_table(declared):
+    syncs = by_table(syncs_from_evidence(evidence(), into(DATABASE), declared))
+    assert syncs == {
+        "employee": AirbyteSync("employee", True, 25, True, True),
+        "position": AirbyteSync("position", True, 4, True, True),
+        "location": AirbyteSync("location", True, 8, True, True),
+    }
+
+
+def test_a_job_that_never_ran_leaves_no_record(declared):
+    answer = evidence()
+    answer["job_details"][0] = job(1, "c-employee", "cancelled", None)
+    assert "employee" not in by_table(syncs_from_evidence(answer, into(DATABASE), declared))
+
+
+def test_a_failed_job_is_recorded_as_failed(declared):
+    answer = evidence()
+    answer["job_details"][0] = job(1, "c-employee", "failed", "employee", 10)
+    assert by_table(syncs_from_evidence(answer, into(DATABASE), declared))["employee"] == AirbyteSync(
+        "employee", False, 10, True, True)
+
+
+def test_writing_into_another_database_is_noticed(declared):
+    answer = evidence()
+    answer["destinations"][0]["configuration"]["database"] = "ELT_ROLLOUT_SOMEONE_ELSE"
+    assert not any(sync.into_rollout_space for sync in syncs_from_evidence(answer, into(DATABASE), declared))
+
+
+@pytest.mark.parametrize("change", [
+    lambda source: source["configuration"].update(host="some-other-host"),
+    lambda source: source["configuration"].update(database="another_database"),
+    lambda source: source.update(configuration=None),
+], ids=["another host", "another database", "the source was deleted"])
+def test_reading_from_anywhere_but_the_declared_source_is_noticed(change, declared):
+    answer = evidence()
+    change(answer["sources"][0])
+    syncs = by_table(syncs_from_evidence(answer, into(DATABASE), declared))
+    assert not syncs["employee"].from_declared_source
+    assert syncs["position"].from_declared_source and syncs["location"].from_declared_source
+
+
+def test_a_table_fetched_from_an_outside_address_is_noticed(declared):
+    """The file source can read any web address, so the address must be the declared one."""
+    answer = evidence()
+    answer["sources"][2]["configuration"]["url"] = "https://example.com/answers/location.csv"
+    assert not by_table(syncs_from_evidence(answer, into(DATABASE), declared))["location"].from_declared_source
+
+
+def test_a_table_the_task_does_not_ask_for_never_counts_as_declared(declared):
+    answer = evidence()
+    answer["job_details"].append(job(4, "c-location", "succeeded", "positions", 4))
+    assert not by_table(syncs_from_evidence(answer, into(DATABASE), declared))["positions"].from_declared_source
+
+
+def test_a_connection_prefix_is_part_of_the_table_name(declared):
+    answer = evidence()
+    answer["connections"][0]["prefix"] = "raw_"
+    assert "raw_employee" in by_table(syncs_from_evidence(answer, into(DATABASE), declared))
+
+
+def test_sync_durations_are_read_from_airbytes_job_list():
+    jobs = [{"jobType": "sync", "status": "succeeded", "duration": "PT2M41S"},
+            {"jobType": "sync", "status": "succeeded", "duration": "PT34S"},
+            {"jobType": "sync", "status": "running", "duration": "PT0S"},
+            {"jobType": "reset", "status": "succeeded", "duration": "PT5S"},
+            {"jobType": "sync", "status": "cancelled"}]
+    assert sync_seconds({"jobs": jobs}) == [161.0, 34.0, 0.0]
+
+
+def test_secrets_are_blanked_before_anything_is_saved():
+    saved = without_secrets({"sources": [{"configuration": {
+        "host": "elt-postgres", "password": "hunter2", "credentials": {"private_key": "abc", "user": "u"}}}]})
+    assert saved == {"sources": [{"configuration": {
+        "host": "elt-postgres", "password": "<removed>", "credentials": {"private_key": "<removed>", "user": "u"}}}]}
+
+
+# ---------------------------------------------------------------------------
+# Real answers saved from the VM
+# ---------------------------------------------------------------------------
+
+AFTER_DESTROY = REPO_ROOT / "runs" / "dry_run_human_resources" / "vm_records" / "airbyte_records" / "evidence_after_destroy.json"
+LIVE = REPO_ROOT / "runs" / "scripted_rollouts" / "solution_evidence.json"
+
+
+@pytest.mark.skipif(not AFTER_DESTROY.is_file(), reason="saved Airbyte records are not in git")
+def test_real_records_survive_deleting_the_pipeline_but_lose_where_and_from(declared):
+    """The dry run ended with `terraform destroy`. Read a day later, Airbyte
+    still listed every job with its row counts, but returned no settings for
+    the deleted sources and destination."""
+    answer = json.loads(AFTER_DESTROY.read_text())
+    assert [c["status"] for c in answer["connections"]] == ["deprecated"] * 3
+    syncs = syncs_from_evidence(answer, into("ELT_DRYRUN"), declared)
+    assert sorted((s.table, s.succeeded, s.rows_committed) for s in syncs) == [
+        ("employee", True, 25), ("employee", True, 25), ("location", True, 8), ("position", True, 4)]
+    assert not any(s.into_rollout_space or s.from_declared_source for s in syncs)
+
+
+@pytest.mark.skipif(not LIVE.is_file(), reason="saved Airbyte records are not in git")
+def test_real_records_of_a_live_pipeline_satisfy_every_requirement(declared):
+    """Saved while a scripted rollout's pipeline still existed, with its database name alongside."""
+    saved = json.loads(LIVE.read_text())
+    syncs = by_table(syncs_from_evidence(saved["evidence"], into(saved["database"]), declared))
+    assert syncs == {
+        "employee": AirbyteSync("employee", True, 25, True, True),
+        "position": AirbyteSync("position", True, 4, True, True),
+        "location": AirbyteSync("location", True, 8, True, True),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Tasks with a kind of source the Airbyte check does not know are refused, not trained on
+# ---------------------------------------------------------------------------
+
+def test_every_benchmark_task_uses_only_verified_kinds_of_source():
+    from elt_env.dataset import check_tasks_are_supported
+    tasks = sorted(p.name for p in (official.benchmark_dir() / "elt-bench" / "snowflake").iterdir() if p.is_dir())
+    assert len(tasks) == 100
+    check_tasks_are_supported(tasks, "snowflake")
+
+
+def test_a_task_with_an_unknown_kind_of_source_is_named():
+    from elt_env.airbyte import unverified_source_kinds
+    config = {"Airbyte": {}, "snowflake": {}, "postgres": {}, "kafka": {"config": {"tables": ["events"]}}}
+    assert unverified_source_kinds(config) == ["kafka"]
+
+
+def test_tables_behind_the_api_must_come_from_the_rollouts_own_api_connector():
+    config = official.task_config("address", "snowflake")
+    declared_for_address = declared_sources(config, api_connector="connector-of-this-rollout")
+    assert declared_for_address["alias"] == ("connector-of-this-rollout",)
+    assert declared_for_address["congress"] == ("elt-mongodb:27017", "address")
+    assert "alias" not in declared_sources(config)        # without a connector id nothing can match
+
+
+ADDRESS = REPO_ROOT / "runs" / "scripted_rollouts" / "address_evidence.json"
+
+
+@pytest.mark.skipif(not ADDRESS.is_file(), reason="saved Airbyte records are not in git")
+def test_real_records_of_a_task_with_mongodb_and_api_sources_satisfy_every_requirement():
+    """Saved from a model's rollout of the task `address`: nine tables from five kinds of source."""
+    saved = json.loads(ADDRESS.read_text())
+    declared_for_address = declared_sources(official.task_config("address", "snowflake"), saved["api_connector"])
+    syncs = by_table(syncs_from_evidence(saved["evidence"], into(saved["database"]), declared_for_address))
+    assert set(syncs) == set(official.source_table_rows("address"))
+    assert all(s.succeeded and s.into_rollout_space and s.from_declared_source for s in syncs.values())
+    assert {name: s.rows_committed for name, s in syncs.items()} == official.source_table_rows("address")
