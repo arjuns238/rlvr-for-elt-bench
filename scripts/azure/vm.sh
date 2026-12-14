@@ -6,6 +6,8 @@
 #   scripts/azure/vm.sh create     create the resource group, the VM and its network pieces (starts billing)
 #   scripts/azure/vm.sh stop       deallocate the VM                          (stops compute billing)
 #   scripts/azure/vm.sh start      start it again
+#   scripts/azure/vm.sh resize <size>   change the VM's size while it is stopped, e.g. Standard_D16s_v4
+#                                       (the disk and everything on it stay as they are)
 #   scripts/azure/vm.sh allow-ssh  re-point the SSH rule at this machine's current public IP
 #   scripts/azure/vm.sh ssh        open a shell on the VM
 #   scripts/azure/vm.sh status     show power state and public IP
@@ -87,6 +89,19 @@ case "${1:-}" in
   stop)
     az_ vm deallocate -g "$AZ_RG" -n "$VM_NAME" -o none
     echo "deallocated: compute billing stopped, the disk is still billed"
+    ;;
+  resize)
+    # Sizes that have worked in this subscription and region, with the public hourly price:
+    #   Standard_D4s_v4    4 CPUs, 16 GB   $0.192   one rollout at a time
+    #   Standard_D8s_v4    8 CPUs, 32 GB   $0.384
+    #   Standard_D16s_v4  16 CPUs, 64 GB   $0.768   a group of four rollouts at once
+    SIZE="${2:?size, e.g. Standard_D16s_v4}"
+    STATE="$(az_ vm show -d -g "$AZ_RG" -n "$VM_NAME" --query powerState -o tsv)"
+    if [[ "$STATE" != "VM deallocated" ]]; then
+      echo "the VM is '$STATE'; stop it first (scripts/azure/vm.sh stop)" >&2; exit 1
+    fi
+    az_ vm resize -g "$AZ_RG" -n "$VM_NAME" --size "$SIZE" -o none
+    echo "resized to $SIZE (still stopped; nothing is billed for compute until it is started)"
     ;;
   start)
     az_ vm start -g "$AZ_RG" -n "$VM_NAME" -o none
