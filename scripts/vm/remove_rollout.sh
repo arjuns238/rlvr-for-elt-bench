@@ -19,7 +19,10 @@ if [[ -f "$PID_FILE" ]]; then
   # Only stop it if that process really is this rollout's guard.
   if [[ "$GUARD_PID" =~ ^[0-9]+$ ]] && grep -q "rollout_guard.py" "/proc/$GUARD_PID/cmdline" 2>/dev/null; then
     kill "$GUARD_PID" 2>/dev/null || true
-    for _ in 1 2 3 4 5 6 7 8 9 10; do kill -0 "$GUARD_PID" 2>/dev/null || break; sleep 0.5; done
+    # Wait until it is gone: it saves its records on the way out, and if the folder were
+    # deleted first that last write would put part of it back.
+    for _ in $(seq 40); do kill -0 "$GUARD_PID" 2>/dev/null || break; sleep 0.5; done
+    kill -9 "$GUARD_PID" 2>/dev/null || true
   fi
 fi
 rm -rf "$HOME/rollouts/$RUN"
