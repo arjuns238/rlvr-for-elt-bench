@@ -17,7 +17,7 @@ were closed are in [docs/design.md](docs/design.md).
 
 ```bash
 scripts/setup_benchmark.sh      # fetches ELT-Bench at the pinned commit into third_party/ (no account needed)
-uv sync
+uv sync                         # uses Python 3.11 (.python-version), which uv downloads if it is missing
 uv run pytest
 ```
 
