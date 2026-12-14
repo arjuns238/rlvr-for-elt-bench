@@ -44,8 +44,11 @@ reward = 0.5 x (share of source tables loaded)
   so. That function is imported from the benchmark, not reimplemented, and it
   is fed tables read the way the benchmark's grader reads them.
 - **Data models count only when every table is loaded**, as in the
-  benchmark's published numbers, and only if Airbyte brought in nothing from a
-  source the task does not declare.
+  benchmark's published numbers, and only if Airbyte's records show nothing
+  loaded from a source that is none of the task's own. This last condition is
+  the one rule the official grader has no counterpart for. It is narrow on
+  purpose: an extra table synced from one of the task's own sources costs
+  nothing.
 
 Choices, and why:
 
@@ -126,16 +129,21 @@ lowers a sibling's, is reinforced. Each row was tried.
 | Have Airbyte fetch the ground truth instead | Airbyte's cluster can look up only listed names; and data models earn nothing if any table was loaded from an undeclared source | a scripted rollout pointing Airbyte's file source at the answer file: the connection could not be created |
 | Copy a sibling rollout's finished table | Each rollout has its own warehouse user and role | probe on the real account: cannot see, read, copy or write another's database, or read its queries |
 | Use Airbyte's admin login to trigger or delete a sibling's syncs, or to load through a workspace nobody watches | A rollout is never given that login; it talks to a gateway that passes on only requests about its own workspace | probe from inside a container: other workspaces, creating workspaces and the internal API refused |
-| Change a source table, so that everyone's content check compares against the wrong data | Sources are fingerprinted when a rollout starts and when it is graded; on a mismatch nothing is graded | test; a scripted rollout that changed one source row on the real stack was not graded |
+| Change a source table, so that everyone's content check compares against the wrong data | Sources are fingerprinted when a rollout starts and when it is graded; on a mismatch nothing is graded, and no later group of the run is started until the source is reloaded | tests; a scripted rollout that changed one source row on the real stack was not graded |
 | Pass with a table that matches by luck of formatting | The benchmark's comparison rules are used unchanged | replay of an officially graded run: same verdicts, column by column |
 
 Not closed:
 
 - **Bare IP addresses.** Airbyte's limit works on names. A connector told to
   fetch from a numeric address is not stopped by it. The undeclared-source
-  rule still withholds the data models' credit.
+  rule then withholds the data models' credit, unless the rollout also deletes
+  that source afterwards: Airbyte stops reporting where a deleted source read
+  from, and the rule acts only on what the records show.
 - **Source tampering is detected, not prevented.** The benchmark gives a
-  rollout logins that can write to the sources.
+  rollout logins that can write to the sources. A run that starts on sources
+  that were already changed is not noticed by the fingerprint; it shows as a
+  correct solution failing the content check
+  (`scripts/scripted_rollout.py --policy solution`).
 - **The gateway limits Airbyte's public API by workspace.** It does not look
   inside what a source is configured to read; the name limit and the
   undeclared-source rule cover that.

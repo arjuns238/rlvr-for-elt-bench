@@ -158,7 +158,9 @@ The ground truth for the tasks you run is fetched with
 A rollout mostly waits on Airbyte, and Airbyte's syncs need CPU. One rollout
 at a time fits on 4 CPUs. Four at once need about 16: on 4 CPUs they took
 three to four times longer and one correct solution was cut off by a time
-limit.
+limit. These figures are for `human_resources`, which has three tables. A
+task with more tables runs more syncs: one rollout of `address` (nine tables)
+took 14 minutes on 4 CPUs.
 
 ## Supported tasks and warehouses
 
@@ -177,8 +179,13 @@ limit.
 
 - Airbyte's outbound limit works on names. A connector told to fetch from a
   numeric IP address is not stopped by it.
-- A rollout that changes a source table is detected (nothing is graded), not
-  prevented.
+- A rollout that changes a source table is detected, not prevented: it is not
+  graded, and later groups of the run refuse to start until the source is
+  reloaded with `scripts/vm/start_sources.sh <task>`.
+- Data models earn nothing when Airbyte's records show a load from a source
+  that is none of the task's own. A rollout that deletes such a source
+  afterwards is not caught by this rule, only by the limit on the names
+  Airbyte can look up.
 - A rollout that deletes its own Airbyte pipeline before it ends loses the
   credit for loading: Airbyte no longer says where a deleted source read from.
 - A reply without a tool call ends a rollout. A weak model that answers with a
