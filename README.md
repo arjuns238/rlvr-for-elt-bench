@@ -122,14 +122,16 @@ of a training run spent its time.
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers, by name, by numeric address, hidden in other settings, or by changing a declared source afterwards: refused by the gateway and the source removed (16 of 16 cases as intended). A source row changed: the rollout was not graded. Other workspaces through the gateway: refused. |
 | One model rollout of `human_resources` (3 tables, 2 data models) | `Qwen4-35B-A3B` scored 1.0 (24 turns, about 6.5 minutes, under $0.10) |
 | One model rollout of `address` (9 tables from all five kinds of source, 1 data model) | `Qwen4-35B-A3B` scored 0.5: every table loaded through Airbyte, the data model wrong (58 turns, 14 minutes, under $0.30) |
+| Four rollouts at once, set up and removed side by side | four scripted correct solutions of `human_resources`: set up in 12 s together (32 to 36 s when started one after another), all four 1.0, removed in about 5 s (16 to 17 s before), nothing left behind. Four rollouts of `address`, each publishing the API connector into its own workspace at the same time: set up, graded and removed, nothing left behind |
+| Baseline of four more tasks, 4 rollouts each, no training (`scripts/evaluate.py`, `Qwen4-35B-A3B`) | `trains` 1.0, 1.0, 1.0, 1.0; `instagram_business` 1.0, 1.0, 1.0, 1.0; `amplitude` 0.67 four times (the same 2 of 54 columns wrong each time); `youtube_analytics` 0.83, 0.67, 0.67, 0.5. All 16 graded, every table loaded through Airbyte, nothing left behind |
 | Two training steps, 4 rollouts of `human_resources` each (`Qwen4-35B-A3B`, `ppo`, 16 CPUs) | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 rollouts graded; both steps applied; about 10 minutes a step; $0.70 of Tinker; no source refused by the gateway; nothing left behind |
 
-Which state of the code each row ran on: the training steps, the scripted
-rollouts and the attacks were run before a group's rollouts were changed to
-be set up and removed side by side instead of one after another. That change
-has run on the simulated stack only; it has not run on the VM yet. The two
-single model rollouts were run before the gateway learned to refuse sources
-the task does not declare. An earlier training run, before the gateway existed, gave
+Which state of the code each row ran on: the side-by-side check and the
+baseline ran on the code as it is. The two training steps, the single scripted
+rollouts and the attacks were run before a group's rollouts were changed to be
+set up and removed side by side instead of one after another. The two single
+model rollouts were run before the gateway learned to refuse sources the task
+does not declare. An earlier training run, before the gateway existed, gave
 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.
 
 Two steps show that the loop runs on real rewards, not that the model learns.
@@ -236,8 +238,9 @@ took 14 minutes on 4 CPUs.
 - **Tasks:** the Airbyte check has been verified on real records for all five
   kinds of source the benchmark uses (Postgres, MongoDB, files on S3, flat
   files, and the benchmark's REST API connector, which is published into each
-  rollout's own Airbyte workspace). Two of the 100 tasks have been run end to
-  end on the real stack, `human_resources` and `address`. All 100 run end to
+  rollout's own Airbyte workspace). Six of the 100 tasks have been run end to
+  end on the real stack: `human_resources`, `address`, `amplitude`, `trains`,
+  `instagram_business` and `youtube_analytics`. All 100 run end to
   end on the simulated stack, which checks what is read from each task's
   files, not its real sources. Each task needs its sources loaded on the VM
   (`scripts/vm/start_sources.sh <task>`), its ground truth downloaded, and its

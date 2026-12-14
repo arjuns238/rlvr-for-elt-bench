@@ -201,9 +201,10 @@ Measured on two training steps of four `human_resources` rollouts each
   step**, because a group's rollouts were started and removed one after
   another. They are now started and removed side by side: each rollout has a
   database, a workspace, a folder and a container of its own, so the starts
-  share nothing, and the source fingerprint is taken once per group. This has
-  run on the simulated stack only; what it saves on the VM is not measured
-  yet. Two things had to hold for it to be safe. A failed start waits for the
+  share nothing, and the source fingerprint is taken once per group. Measured
+  on the VM with four rollouts: set-up 12 s (from 32 to 36), clean-up about
+  5 s (from 16 to 17), so about 33 s of a ten-minute step. Two things had to
+  hold for it to be safe. A failed start waits for the
   others before it is passed on, and a run stopped in the middle of setting up
   lets the starts finish first; otherwise cleanup would run while a database
   or a container is still being created and leave it behind. (A test of the
@@ -242,6 +243,8 @@ Measured on two training steps of four `human_resources` rollouts each
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |
 | One model rollout, `human_resources` (3 tables, 2 models) | `Qwen4-35B-A3B`: 1.0 (an earlier one: 0.75) |
 | One model rollout, `address` (9 tables from all five kinds of source, 1 model) | `Qwen4-35B-A3B`: 0.5, every table loaded through Airbyte, the data model wrong |
+| Four rollouts at once, set up and removed side by side | four scripted correct solutions: 1.0 each, set up in 12 s, nothing left behind; four rollouts of a task that needs the API connector published per workspace: the same |
+| Baseline of four more tasks, 4 rollouts each, no training | `trains` and `instagram_business`: 1.0 every time. `amplitude`: 0.67 every time, the same 2 of 54 columns wrong. `youtube_analytics`: 0.83, 0.67, 0.67, 0.5 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
 
@@ -254,11 +257,25 @@ wrong. Whether that holds needs baseline rollouts on more tasks, which
 `scripts/evaluate.py` runs: the same environment and runner, no optimizer
 step, and the same command with saved weights for an "after".
 
-Every real-stack row above was run before a group's rollouts were changed to
-be set up and removed side by side (section 5). That change has run on the
-simulated stack only.
+**Where the training signal is.** Rewards are compared within a group of
+rollouts of one task, so a task teaches something only when its rollouts end
+differently. For this model that is rare on small tasks. Of the six tasks run,
+two were solved by every rollout, one was missed in exactly the same way by
+every rollout (`amplitude`: the same two columns, which points at how the
+description is read, or at the ground truth, and not at chance), one was
+solved by most (`human_resources`), and one gave four different outcomes
+(`youtube_analytics`: one rollout ran out of turns, the others differed in
+which of the three data models they got right). So a training set has to be
+chosen by measurement: tasks at the edge of what the model can do, found with
+a baseline like this one, and groups large enough for a different outcome to
+show up. A finer reward would not have changed that: the `amplitude` rollouts
+agree column for column.
 
-Two of the 100 tasks have been run on the real stack. The other 98 use the
+The side-by-side check and the baseline ran on the code as it is; the other
+real-stack rows were run before a group's rollouts were set up and removed
+side by side (section 5).
+
+Six of the 100 tasks have been run on the real stack. The other 94 use the
 same five kinds of source, all of which the Airbyte check has been verified
 for, and all 100 run end to end on the simulated stack, which exercises what
 is read from each task's files: its tables, where each must come from, its
