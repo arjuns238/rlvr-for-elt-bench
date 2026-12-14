@@ -1,20 +1,185 @@
 # rlvr-for-elt-bench
 
-A reinforcement learning with verifiable rewards (RLVR) environment for
+A reinforcement-learning environment for
 [ELT-Bench](https://github.com/uiuc-kang-lab/ELT-Bench), built on the
 [Tinker cookbook](https://github.com/thinking-machines-lab/tinker-cookbook).
 
-In each rollout a language model reads an ELT task specification, configures and
-runs extraction and loading, writes the requested transformations, and submits a
-pipeline. The environment grades the resulting warehouse state by executing
-queries against it and returns a reward for RL training.
+In each rollout a language model is given an ELT-Bench task and a shell. It
+has to configure Airbyte through Terraform to load the task's source tables
+into a warehouse, write dbt models for the data models the task asks for, and
+stop. The environment then reads the warehouse and Airbyte's records and
+returns a reward. The design, the reward's rules and the ways of cheating that
+were closed are in [docs/design.md](docs/design.md).
 
-## Status
+## The three things to run
 
-Work in progress. Nothing here is runnable yet.
+### 1. Tests, with no credentials
 
-## Planned checks
+```bash
+scripts/setup_benchmark.sh      # fetches ELT-Bench at the pinned commit into third_party/ (no account needed)
+uv sync
+uv run pytest
+```
 
-- A local integration test that needs no credentials.
-- A rollout on an official ELT-Bench task against a real warehouse.
-- A Tinker RL optimization step that uses rewards from execution.
+`tests/test_integration.py` is the end-to-end one. It runs whole groups of
+rollouts through the cookbook's own rollout runner and this environment, with
+a scripted policy in place of the model and a small simulated stack in place
+of the VM, the warehouse and Airbyte. The reward is the real one, so different
+behaviour earns different rewards: loading through Airbyte and building both
+models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
+
+The other test files cover the reward's rules on made-up tables, reading
+Airbyte's records, the group builder's wiring and cleanup, and the sandbox.
+A few tests replay records of real runs that are kept out of git; they are
+skipped on a fresh clone.
+
+### 2. One rollout of an official task with a real model
+
+```bash
+uv run --extra snowflake python scripts/model_rollout.py --host azureuser@<vm address>
+```
+
+This samples `Qwen/Qwen4-35B-A3B` on Tinker, lets it work on `human_resources`
+in a container on the VM, grades what it left in Snowflake, prints both the
+reward the environment paid and the grade, and removes everything again. It
+needs the set-up under "The real stack" below, and spends a few cents of Tinker
+credit.
+
+To see the same path without a model:
+`scripts/scripted_rollout.py --policy nothing` must score 0.0.
+
+### 3. Training steps on real rewards
+
+```bash
+uv run --extra snowflake python scripts/train.py --host azureuser@<vm address> --steps 2 --group-size 4 --loss-fn ppo
+```
+
+Each step runs a group of rollouts of a task at the same time, grades each one,
+centres the rewards within the group and takes one optimizer step on Tinker.
+A group of four needs a 16-CPU VM (see "Capacity").
+
+To try the training loop itself for a few cents, with nothing real behind it:
+
+```bash
+uv run python scripts/train.py --stand-ins --steps 2 --group-size 4 --max-turns 2
+```
+
+Do this first for any new model and read the line "tokens trained on". If it
+is several times the size of the rollouts' final prompts, the model's prompt
+format makes every turn a separate training example and training costs many
+times more; pick another format with `--renderer-name`.
+
+## What has been run
+
+| Check | Result |
+|---|---|
+| Tests | pass |
+| Scripted rollouts on the real stack | do-nothing 0.0; a correct solution 1.0; nothing left behind |
+| Deliberate attacks on the real stack | Airbyte pointed at the published answers: the load failed. A source row changed: the rollout was not graded. Other workspaces through the gateway: refused. |
+| One model rollout of `human_resources` (3 tables, 2 data models) | `Qwen4-35B-A3B` scored 1.0 (24 turns, about 6.5 minutes, under $0.10) |
+| One model rollout of `address` (9 tables from all five kinds of source, 1 data model) | `Qwen4-35B-A3B` scored 0.5: every table loaded through Airbyte, the data model wrong (58 turns, 14 minutes, under $0.30) |
+| Two training steps, 4 rollouts of `human_resources` each | rewards 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0; both steps applied; about $0.75 |
+
+The two training steps were run before the Airbyte gateway, the source-tamper
+check and the rule about undeclared sources were added; everything else in the
+table was run with them. Two steps show that the loop runs on real rewards,
+not that the model learns.
+
+## The reward, in short
+
+```
+reward = 0.5 x (share of source tables loaded)
+       + 0.5 x (share of data models right)     if every table is loaded, else + 0
+```
+
+A table is loaded when the benchmark's own content check says it is identical
+to its source and Airbyte has a valid record of loading it. A data model is
+right when the benchmark's own comparison function says it matches the ground
+truth. Nothing in between earns credit. `elt_env/reward.py` has the rules and
+`tests/test_reward.py` shows each one on a small example.
+
+## Layout
+
+| Path | What is there |
+|---|---|
+| `elt_env/reward.py` | The reward, as a function of evidence. |
+| `elt_env/official.py` | The only file that touches the benchmark's code. |
+| `elt_env/env.py` | One group of rollouts: set-up, the shell tool, grading, cleanup. |
+| `elt_env/sandbox.py` | Running commands in a rollout's container, over SSH. |
+| `elt_env/destination.py`, `elt_env/snowflake.py` | What a warehouse must provide, and Snowflake's version. |
+| `elt_env/airbyte.py` | Reading Airbyte's records. |
+| `elt_env/dataset.py` | Batches of task groups for the cookbook's training loop. |
+| `elt_env/standins.py` | Stand-ins for the VM, warehouse and Airbyte, for tests. |
+| `scripts/` | The commands above, plus set-up scripts for Azure, Snowflake and the VM. |
+| `tests/` | The tests. |
+| `docs/design.md` | The design. |
+
+## The real stack
+
+A real rollout needs three things outside this repository.
+
+**A Linux VM** that runs Docker, Airbyte 1.5.1 and the benchmark's source
+containers. `scripts/azure/vm.sh` creates, starts, stops and resizes one on
+Azure. On the VM, in this order:
+
+```bash
+scripts/vm/install_base.sh
+scripts/vm/install_airbyte.sh
+scripts/vm/download_benchmark.sh
+scripts/vm/start_sources.sh <task>          # once per task, and again after every restart of the VM
+scripts/vm/setup_airbyte_connector.sh       # after push_snowflake_credential.sh, which runs on the laptop (see below)
+scripts/vm/build_agent_image.sh             # builds elt-swe and elt-swe:restricted
+```
+
+Each script's first lines say what it does and what it needs. Then, from the
+laptop, the list of names Airbyte may look up:
+
+```bash
+uv run --extra snowflake python scripts/airbyte_allowlist.py <task> ... > allowed_names.txt
+# copy it to the VM, then on the VM: scripts/vm/airbyte_dns.sh restrict allowed_names.txt
+```
+
+The scripts under `scripts/vm/` have to be on the VM at `~/elt-env/scripts/vm/`.
+
+**A Snowflake account.** `scripts/snowflake/bootstrap.sh` prints SQL for the
+account's owner to run once; `scripts/snowflake/setup_account.py` does the
+rest and writes `snowflake_credential.json`, which git ignores.
+`scripts/vm/push_snowflake_credential.sh` copies the part the benchmark's own
+set-up scripts expect to the VM. `scripts/snowflake/probe_cross_rollout_access.py`
+checks that one rollout cannot reach another's database.
+
+**A Tinker API key**, as `TINKER_API_KEY` in `.env` (see `.env.example`).
+
+The ground truth for the tasks you run is fetched with
+`uv run python scripts/download_ground_truth.py <task> ...`.
+
+## Capacity
+
+A rollout mostly waits on Airbyte, and Airbyte's syncs need CPU. One rollout
+at a time fits on 4 CPUs. Four at once need about 16: on 4 CPUs they took
+three to four times longer and one correct solution was cut off by a time
+limit.
+
+## Supported tasks and warehouses
+
+- **Warehouse:** Snowflake. Another warehouse is one file implementing
+  `elt_env/destination.py`; the environment does not name Snowflake.
+- **Tasks:** the Airbyte check has been verified on real records for all five
+  kinds of source the benchmark uses (Postgres, MongoDB, files on S3, flat
+  files, and the benchmark's REST API connector, which is published into each
+  rollout's own Airbyte workspace). Two of the 100 tasks have been run end to
+  end, `human_resources` and `address`; the other 98 use the same kinds of
+  source but have not been run. Each task needs its sources loaded on the VM
+  (`scripts/vm/start_sources.sh <task>`), its ground truth downloaded, and its
+  flat-file hosts on Airbyte's list of allowed names.
+
+## Known limits
+
+- Airbyte's outbound limit works on names. A connector told to fetch from a
+  numeric IP address is not stopped by it.
+- A rollout that changes a source table is detected (nothing is graded), not
+  prevented.
+- A rollout that deletes its own Airbyte pipeline before it ends loses the
+  credit for loading: Airbyte no longer says where a deleted source read from.
+- A reply without a tool call ends a rollout. A weak model that answers with a
+  plan and no command scores zero for that reason alone.
