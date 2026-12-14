@@ -184,7 +184,10 @@ reason was not in the saved records either.) A rollout can now read the
 record and the log of its own jobs through four read-only addresses of
 Airbyte's internal API, and its workspace has a page that shows how
 (`documentation/job_logs.md`); the saved evidence keeps the reasons. See
-`docs/design.md`. Tested against a stand-in Airbyte, not yet on the real one.
+`docs/design.md`. Checked on the real stack with a sync made to fail: the
+rollout read the reason and the logs, and everything else stayed refused.
+Airbyte still had the training run's records: that rollout had misspelled the
+warehouse's host name by one letter, which the reason states.
 
 The attacks can be run again. From the laptop, 16 cases against a rollout's
 Airbyte gateway, from inside its container (the last line printed says how many
@@ -197,6 +200,15 @@ uv run --extra snowflake python scripts/scripted_rollout.py --host azureuser@<vm
 
 On the VM, `bash ~/elt-env/scripts/vm/cluster_reach.sh` shows what Airbyte's own
 cluster can reach.
+
+Reading a failed job can be checked again in the same way. It needs a pipeline
+whose sync fails (for example a scripted solution whose destination names a
+database that does not exist). `scripts/probes/job_logs_probe/files/` holds two
+scripts to add to that solution's files and run after the sync has failed:
+`job_logs_probe.py` (what can and cannot be read) and `page_commands.py` (the
+commands of `documentation/job_logs.md`, as printed). On the VM,
+`bash ~/elt-env/scripts/vm/job_record_secrets.sh <job id>` counts Airbyte's own
+secrets in a job's full record and prints no value.
 
 ## The reward, in short
 
@@ -312,8 +324,7 @@ took 14 minutes on 4 CPUs.
   credit for loading: Airbyte no longer says where a deleted source read from.
 - A rollout can read why its own sync failed, and the log, but cannot test a
   connection before syncing: Airbyte offers that only on its internal API,
-  which stays closed apart from four addresses that read one job. Reading a
-  failed job is tested against a stand-in Airbyte, not yet on the real one.
+  which stays closed apart from four addresses that read one job.
 - Each rollout's `documentation` folder has one page the benchmark does not
   have (`job_logs.md`). A model evaluated elsewhere will not find it there.
 - A reply without a tool call ends a rollout. A weak model that answers with a

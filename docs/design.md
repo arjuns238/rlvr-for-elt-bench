@@ -252,8 +252,31 @@ a tool of its own for reading logs (it would exist only in this environment).
 Each rollout's saved evidence now also keeps why each attempt failed, and the
 number of failed syncs is logged with the reward (`airbyte_syncs_failed`).
 
-Tested against a stand-in Airbyte (`tests/test_gateway.py`); not yet run
-against the real one, and what a real log holds has not been looked at.
+Run on the real stack, with a scripted rollout whose destination names a
+database that does not exist. Its sync failed after 38 seconds. From inside
+its container the rollout then read the reason through the gateway
+("Cannot perform CREATE SCHEMA. This session does not have a current
+database."), the logs, and one attempt; ten jobs of other rollouts were
+refused, and so were seven other internal addresses, among them the ones that
+mark a job as succeeded and write its row counts (26 of 26 checks,
+`scripts/probes/job_logs_probe`). The four commands printed on the page ran
+as printed. A job's full record with logs was 45 to 90 thousand characters,
+so it has to be saved and searched, as the page says.
+
+What such a record holds was also checked (`scripts/vm/job_record_secrets.sh`):
+none of the values in Airbyte's own Kubernetes secrets (its admin password,
+its signing keys) appear in the records of three failed jobs, and neither do
+the words "password" or "token". The login of Airbyte's own database is its
+published default, the word "airbyte", which is in every log line as part of
+names; a rollout cannot reach that database.
+
+The two rollouts of the training run that had syncs fail could both have been
+put right by this. Airbyte's records of their jobs were still there: one had
+misspelled the warehouse's host name by one letter, so every sync failed
+when the destination was checked ("JDBC driver encountered communication
+error" with the misspelled name in the message), and it scored 0; the other
+had created connections with no tables in them ("The catalog contained no
+streams").
 
 Not closed:
 
@@ -356,7 +379,7 @@ Measured on two training steps of four `human_resources` rollouts each
 | Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
-| A rollout reading why its own sync failed, and the log | against a stand-in Airbyte only: its own job readable, other rollouts' jobs and the rest of the internal API refused. Not yet run on the real stack |
+| A rollout reading why its own sync failed, and the log | on the real stack, a scripted rollout with a sync made to fail: reason and logs readable from inside the container (26 of 26 checks), the page's commands work as printed, other rollouts' jobs and the rest of the internal API refused, none of Airbyte's secrets in the records |
 
 **Does the model learn?** Not visibly, in what could be afforded. Twelve steps
 of four rollouts on the one baseline task with differing outcomes left the
@@ -397,8 +420,11 @@ This is not a fault of the grading: the comparison is the benchmark's own,
 and the reference is the benchmark's published one. It is a property of the
 task. A rollout can still get there, by noticing that the table of videos is
 nearly empty and working the duration out from the view figures, but nothing
-in the task says so. That a solution written this way scores 1.0 has not been
-run. The columns `amplitude` misses have not been looked into.
+in the task says so. Checked: the data model rebuilt from the task's source
+table, with the duration worked out this way, matches the reference in all 18
+columns under the benchmark's comparison; with the duration left empty, that
+one column fails and the other 17 match. The columns `amplitude` misses have
+not been looked into.
 
 The earlier two training steps show that the loop runs on real rewards. They do not show
 learning, and in the first of the two all four rewards were equal, so that
