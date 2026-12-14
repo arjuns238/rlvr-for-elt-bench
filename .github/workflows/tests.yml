@@ -1,0 +1,24 @@
+# Runs the credential-free tests on a clean Linux machine, exactly as the README says to:
+# fetch the benchmark at its pinned commit, install, run pytest. No secrets are used.
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Fetch ELT-Bench at the pinned commit
+        run: scripts/setup_benchmark.sh
+      - name: Install
+        run: uv sync
+      - name: Tests
+        run: uv run pytest -q

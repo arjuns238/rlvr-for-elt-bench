@@ -114,7 +114,10 @@ task's config for it, whether an Airbyte destination points at it, the
 warehouse's addresses, the content check, and reading one data model. Another
 warehouse is one more file with those methods. The isolation rule (one rollout
 cannot reach another's space) is stated there once and checked by a probe each
-warehouse has to pass.
+warehouse has to pass. The benchmark itself has every task for Redshift and
+Databricks as well; the tests run whole groups under both names with a
+stand-in destination, and the task files, the prompt wording and the config
+section all follow the name. No real destination for either has been written.
 
 **Why the trainer runs on the laptop.** Grading needs the ground truth and a
 login that can create and drop databases. Neither is on the VM, where
@@ -177,46 +180,69 @@ Not closed:
 
 ## 5. Where the time goes
 
-One rollout of the smallest task by `Qwen4-35B-A3B` took about six and a half
-minutes:
+Measured on two training steps of four `human_resources` rollouts each
+(`Qwen4-35B-A3B`, 16 CPUs, four at once). A step took about ten minutes.
+`scripts/time_breakdown.py` prints this from a run's records.
 
-| Part | Time | Share |
+| Part | Average | Whose time |
 |---|---|---|
-| Waiting on three Airbyte syncs | about 160 s | 42% |
-| The model's own turns | about 165 s | 43% |
-| Terraform creating sources and connections | about 35 s | 9% |
-| Set-up, grading and clean-up | about 22 s | 6% |
+| The model writing its replies | 243 s per rollout | the model |
+| Waiting for Airbyte's syncs | 112 s per rollout | Airbyte |
+| Terraform creating sources and connections | 44 s per rollout | Airbyte |
+| Warehouse queries, dbt, reading and writing files | 49 s per rollout | the task |
+| Setting up the group | 32 to 36 s per step | this environment |
+| Grading | about 10 s per rollout | this environment |
+| Cleaning up the group | 16 to 17 s per step | this environment |
+| Optimizer step | 17 s per step | Tinker |
 
-A sync takes two to three minutes even for four rows: that is Airbyte starting
-a job. So the environment's own steps are not where the time is.
-
-- **Rollouts run side by side**, and a training step then takes about as long
-  as one rollout. This is bounded by CPU: four at once on 4 CPUs took 15 to 18
-  minutes each and one correct solution was cut off by a time limit; on 16
-  CPUs four scripted rollouts at once took the same five and a half minutes as
-  one alone, and a training step of four model rollouts took about ten minutes.
+- **Computing the reward is not where the time is**: about ten seconds of a
+  ten-minute step.
+- **The environment's own part was setting up and cleaning up, about 50 s a
+  step**, because a group's rollouts were started and removed one after
+  another. They are now started and removed side by side: each rollout has a
+  database, a workspace, a folder and a container of its own, so the starts
+  share nothing, and the source fingerprint is taken once per group. This has
+  run on the simulated stack only; what it saves on the VM is not measured
+  yet. Two things had to hold for it to be safe. A failed start waits for the
+  others before it is passed on, and a run stopped in the middle of setting up
+  lets the starts finish first; otherwise cleanup would run while a database
+  or a container is still being created and leave it behind. (A test of the
+  second case found exactly that leak in the code as it was.)
+- **Airbyte's fixed cost per sync is the largest part the environment could
+  touch**: 75 to 120 s for a table of 25 rows, which is Airbyte starting a job.
+  The model waits with the benchmark's own job checker, which looks every ten
+  seconds, so little of that is idle waiting. The one real cut is starting
+  some rollouts with the tables already loaded (the benchmark's transform-only
+  mode). That would make those rollouts about a third shorter and stops them
+  practising the loading stage. Not built.
+- **A step lasts as long as its slowest rollout** (617 s against 446 s for the
+  fastest of the same group), whatever the group size, as long as the CPUs
+  are there: about four per rollout of a three-table task. On 4 CPUs four
+  rollouts at once took 15 to 18 minutes each and one correct solution was cut
+  off by a time limit; on 16 they took the same time as one alone. The VM
+  costs about $0.77 an hour at 16 CPUs against about $2 an hour of Tinker
+  tokens at this rate, so more rollouts per hour is bought most cheaply with a
+  larger VM. With several groups per step the cookbook's asynchronous mode
+  would also stop one slow rollout holding up the step. Not tried.
 - **A rollout that outlives its time limit is dropped**, not scored, and each
-  rollout's sync durations are logged so an overloaded run can be recognised.
+  rollout's sync durations and the environment's own set-up and grading times
+  are logged with its grade, so an overloaded run can be recognised.
 - **Token cost is small if the conversation is trained on once.** That depends
   on the model's prompt format: one that removes earlier reasoning from the
   conversation makes every turn a separate training example (20 times the
   tokens for a 50-turn rollout). The training script warns when that happens.
-- **Not built:** starting rollouts with the tables already loaded (the
-  benchmark's transform-only mode), which would skip Terraform and the syncs.
-  It would make rollouts several times shorter but stops practising the
-  loading stage.
 
 ## 6. What has been run
 
 | Check | Result |
 |---|---|
-| Tests, no credentials | pass, including whole scripted rollouts through the cookbook's rollout runner on a simulated stack |
+| Tests, no credentials, network refused | pass (about 320). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |
 | One model rollout, `human_resources` (3 tables, 2 models) | `Qwen4-35B-A3B`: 1.0 (an earlier one: 0.75) |
 | One model rollout, `address` (9 tables from all five kinds of source, 1 model) | `Qwen4-35B-A3B`: 0.5, every table loaded through Airbyte, the data model wrong |
-| Two training steps, 4 rollouts each, on the code as it is | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
+| Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
 
 Two training steps show that the loop runs on real rewards. They do not show
@@ -224,9 +250,17 @@ learning, and in the first of the two all four rewards were equal, so that
 update carried no signal. On the smallest task the larger model is near the ceiling and the
 small one near the floor. The one harder task tried so far points at where
 the signal is: the larger model loaded everything and got the transformation
-wrong. Whether that holds needs baseline rollouts on more tasks.
+wrong. Whether that holds needs baseline rollouts on more tasks, which
+`scripts/evaluate.py` runs: the same environment and runner, no optimizer
+step, and the same command with saved weights for an "after".
 
-Two of the 100 tasks have been run. The other 98 use the same five kinds of
-source, all of which the Airbyte check has been verified for, and a test
-checks that every graded table of every task has a source it must come from.
-But each task needs its sources loaded on the VM and has not been tried.
+Every real-stack row above was run before a group's rollouts were changed to
+be set up and removed side by side (section 5). That change has run on the
+simulated stack only.
+
+Two of the 100 tasks have been run on the real stack. The other 98 use the
+same five kinds of source, all of which the Airbyte check has been verified
+for, and all 100 run end to end on the simulated stack, which exercises what
+is read from each task's files: its tables, where each must come from, its
+data models and its instruction. But each task needs its sources loaded on
+the VM and has not been tried there.

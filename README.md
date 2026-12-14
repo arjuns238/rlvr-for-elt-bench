@@ -21,16 +21,41 @@ uv sync
 uv run pytest
 ```
 
+About 320 tests, half a minute. They need no account, no key and no network:
+every test runs with outside connections refused. `.github/workflows/tests.yml`
+runs the same three commands on Linux at every push.
+
 `tests/test_integration.py` is the end-to-end one. It runs whole groups of
 rollouts through the cookbook's own rollout runner and this environment, with
 a scripted policy in place of the model and a small simulated stack in place
 of the VM, the warehouse and Airbyte. The reward is the real one, so different
 behaviour earns different rewards: loading through Airbyte and building both
 models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
+`uv run pytest tests/test_integration.py -v` lists what it checks:
 
-The other test files cover the reward's rules on made-up tables, reading
-Airbyte's records, the group builder's wiring and cleanup, and the sandbox.
-A few tests replay records of real runs that are kept out of git; they are
+- **every task**: each of the benchmark's 100 tasks runs end to end, with its
+  own tables, sources, data models and instruction read from the benchmark;
+- **other warehouses**: the same environment under the benchmark's other two
+  warehouse names, with nothing else changed;
+- **behaviour**: the rewards above, and a group whose rollouts behave
+  differently;
+- **what the model sees**: the official instruction, and the output of its
+  own commands;
+- **when things fail**: a rollout that cannot be graded or hangs is dropped
+  and the rest of its group goes on; everything is removed in every case;
+- **towards training**: a group's rewards become the per-token numbers the
+  optimizer is given, through the cookbook's own functions.
+
+| Other test file | What it covers |
+|---|---|
+| `test_reward.py` | each rule of the reward on a small example |
+| `test_env.py` | one group's set-up, tool, grading and cleanup, including a run stopped half way |
+| `test_airbyte.py`, `test_gateway.py` | reading Airbyte's records; the gateway that keeps only declared sources |
+| `test_snowflake.py` | what the Snowflake destination asks Snowflake to do, against a recording connection; that every destination has the same methods |
+| `test_dataset.py`, `test_scripts.py` | the training batches; cutting a training run short; the evaluation summary; the timing breakdown |
+| `test_official.py`, `test_sandbox.py`, `test_dry_run_parity.py` | the benchmark's own code as used here; running commands; replay of a hand-solved task against the official grader |
+
+Seven tests replay records of real runs that are kept out of git; they are
 skipped on a fresh clone.
 
 ### 2. One rollout of an official task with a real model
@@ -58,6 +83,12 @@ Each step runs a group of rollouts of a task at the same time, grades each one,
 centres the rewards within the group and takes one optimizer step on Tinker.
 A group of four needs a 16-CPU VM (see "Capacity").
 
+For a run of many steps, `--save-every 5 --keep-checkpoint` saves the weights
+on the way (a run that dies goes on from there with `--log-path <its folder>`),
+`--compute-post-kl` logs how far each update moved the model,
+`--stop-after-equal-groups 4` stops a run whose groups keep coming out with
+equal rewards, and `--time-limit` has to be raised above its two hours.
+
 To try the training loop itself for a few cents, with nothing real behind it:
 
 ```bash
@@ -68,6 +99,19 @@ Do this first for any new model and read the line "tokens trained on". If it
 is several times the size of the rollouts' final prompts, the model's prompt
 format makes every turn a separate training example and training costs many
 times more; pick another format with `--renderer-name`.
+
+### Measuring a model, without training
+
+```bash
+uv run --extra snowflake python scripts/evaluate.py --host azureuser@<vm address> --task human_resources --rollouts 8
+```
+
+The same environment and rollout runner as training, no optimizer step. Use it
+before training to find tasks where rewards differ between rollouts (a task
+every rollout solves gives the optimizer nothing), and after training with
+`--checkpoint <sampler path>` for the "after" to put next to the "before".
+`python3 scripts/time_breakdown.py runs/train/<time>` shows where each rollout
+of a training run spent its time.
 
 ## What has been run
 
@@ -81,9 +125,11 @@ times more; pick another format with `--renderer-name`.
 | Two training steps, 4 rollouts of `human_resources` each (`Qwen4-35B-A3B`, `ppo`, 16 CPUs) | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 rollouts graded; both steps applied; about 10 minutes a step; $0.70 of Tinker; no source refused by the gateway; nothing left behind |
 
 Which state of the code each row ran on: the training steps, the scripted
-rollouts and the attacks were run on the code as it is. The two single model
-rollouts were run before the gateway learned to refuse sources the task does
-not declare. An earlier training run, before the gateway existed, gave
+rollouts and the attacks were run before a group's rollouts were changed to
+be set up and removed side by side instead of one after another. That change
+has run on the simulated stack only; it has not run on the VM yet. The two
+single model rollouts were run before the gateway learned to refuse sources
+the task does not declare. An earlier training run, before the gateway existed, gave
 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.
 
 Two steps show that the loop runs on real rewards, not that the model learns.
@@ -127,8 +173,8 @@ truth. Nothing in between earns credit. `elt_env/reward.py` has the rules and
 | `elt_env/destination.py`, `elt_env/snowflake.py` | What a warehouse must provide, and Snowflake's version. |
 | `elt_env/airbyte.py` | Reading Airbyte's records. |
 | `elt_env/dataset.py` | Batches of task groups for the cookbook's training loop. |
-| `elt_env/standins.py` | Stand-ins for the VM, warehouse and Airbyte, for tests. |
-| `scripts/` | The commands above, plus set-up scripts for Azure, Snowflake and the VM. |
+| `elt_env/standins.py` | Stand-ins for the VM, warehouse and Airbyte, for tests. They work for every task and warehouse name. |
+| `scripts/` | The commands above (`model_rollout.py`, `train.py`, `evaluate.py`, `scripted_rollout.py`, `time_breakdown.py`), plus set-up scripts for Azure, Snowflake and the VM. |
 | `tests/` | The tests. |
 | `docs/design.md` | The design. |
 
@@ -183,13 +229,17 @@ took 14 minutes on 4 CPUs.
 ## Supported tasks and warehouses
 
 - **Warehouse:** Snowflake. Another warehouse is one file implementing
-  `elt_env/destination.py`; the environment does not name Snowflake.
+  `elt_env/destination.py`; the environment does not name Snowflake. The
+  benchmark has every task for Redshift and Databricks too, and the tests run
+  the environment under both names with a stand-in destination. No real
+  Redshift or Databricks destination has been written.
 - **Tasks:** the Airbyte check has been verified on real records for all five
   kinds of source the benchmark uses (Postgres, MongoDB, files on S3, flat
   files, and the benchmark's REST API connector, which is published into each
   rollout's own Airbyte workspace). Two of the 100 tasks have been run end to
-  end, `human_resources` and `address`; the other 98 use the same kinds of
-  source but have not been run. Each task needs its sources loaded on the VM
+  end on the real stack, `human_resources` and `address`. All 100 run end to
+  end on the simulated stack, which checks what is read from each task's
+  files, not its real sources. Each task needs its sources loaded on the VM
   (`scripts/vm/start_sources.sh <task>`), its ground truth downloaded, and its
   flat-file hosts on Airbyte's list of allowed names.
 
