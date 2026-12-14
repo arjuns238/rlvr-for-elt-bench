@@ -22,6 +22,7 @@ from tinker_cookbook.renderers.base import ToolCall
 import elt_env.env as env_module
 from elt_env.env import EltEnvGroupBuilder, GradingFailed
 from elt_env.reward import CandidateProblem
+from elt_env.sandbox import HostResult
 from elt_env.standins import TASK, StandInAirbyte, StandInDestination, StandInHost, write_stand_in_ground_truth
 
 class FakeRenderer:
@@ -46,6 +47,43 @@ def world(tmp_path, monkeypatch):
     builder = EltEnvGroupBuilder(task=TASK, group_size=2, model_name="any", host=host, destination=destination,
                                  airbyte=airbyte, ground_truth_dir=tmp_path / "gt", records_dir=tmp_path / "records")
     return builder, host, destination, airbyte
+
+
+class SlowHost(StandInHost):
+    """A VM on which starting and removing a rollout take a while, to see how many run at the same time.
+
+    With `together` set, each start (and each removal) waits until that many are under way before
+    it goes on, so a test of "side by side" does not depend on how fast the machine is. If they
+    never are (the code runs them one after another), the wait gives up after a few seconds and
+    the test's own check fails.
+    """
+
+    def __init__(self, together: int = 0):
+        super().__init__()
+        self.together = together
+        self.running_now: dict[str, int] = {}
+        self.most_at_once: dict[str, int] = {}
+        self.fail_first_start = False
+
+    async def run(self, command, stdin=None, timeout=None) -> HostResult:
+        script = command[1].rsplit("/", 1)[-1] if len(command) > 1 else ""
+        if script not in ("start_agent_container.sh", "remove_rollout.sh"):
+            return await super().run(command, stdin=stdin, timeout=timeout)
+        first_start = script == "start_agent_container.sh" and not self.scripts_run(script)
+        self.running_now[script] = self.running_now.get(script, 0) + 1
+        self.most_at_once[script] = max(self.most_at_once.get(script, 0), self.running_now[script])
+        try:
+            if self.fail_first_start and first_start:
+                self.commands.append(list(command))
+                return HostResult(1, "", "docker: no such image")       # fails at once, while the others are busy
+            for _ in range(500):                                         # at most five seconds
+                if self.most_at_once[script] >= self.together:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.01)
+            return await super().run(command, stdin=stdin, timeout=timeout)
+        finally:
+            self.running_now[script] -= 1
 
 
 def bash_call(command: str) -> dict:
@@ -73,12 +111,15 @@ def test_each_rollout_gets_its_own_database_workspace_and_container(world):
     assert first.airbyte_workspace != second.airbyte_workspace
     assert first.sandbox.container != second.sandbox.container
     # The container script is told which task, database and Airbyte workspace this rollout has.
-    started = host.scripts_run("start_agent_container.sh")
-    assert [c[2:] for c in started] == [[r.rollout_id, TASK] for r in (first, second)]
-    sent = [json.loads(stdin) for command, stdin in host.inputs if command[1].endswith("start_agent_container.sh")]
-    assert [s["destination"] for s in sent] == ["snowflake", "snowflake"]
-    assert [s["config"]["snowflake"]["config"]["database"] for s in sent] == [first.database, second.database]
-    assert [s["config"]["Airbyte"]["config"]["workspace_id"] for s in sent] == [first.airbyte_workspace, second.airbyte_workspace]
+    # (Rollouts start side by side, so what was sent is matched to its rollout by name, not by position.)
+    sent = {command[2]: (command[3], json.loads(stdin)) for command, stdin in host.inputs
+            if command[1].endswith("start_agent_container.sh")}
+    assert set(sent) == {first.rollout_id, second.rollout_id}
+    for rollout in (first, second):
+        task, request = sent[rollout.rollout_id]
+        assert task == TASK and request["destination"] == "snowflake"
+        assert request["config"]["snowflake"]["config"]["database"] == rollout.database
+        assert request["config"]["Airbyte"]["config"]["workspace_id"] == rollout.airbyte_workspace
 
 
 def test_each_rollout_gets_its_own_login_and_it_never_goes_on_a_command_line(world):
@@ -86,14 +127,15 @@ def test_each_rollout_gets_its_own_login_and_it_never_goes_on_a_command_line(wor
     run(builder.make_envs())
     first, second = builder.rollouts
     assert first.login.username != second.login.username and first.login.password != second.login.password
-    sent = [json.loads(stdin)["config"]["snowflake"]["config"]
-            for command, stdin in host.inputs if command[1].endswith("start_agent_container.sh")]
-    assert [(s["username"], s["password"], s["role"]) for s in sent] == [
-        (r.login.username, r.login.password, r.login.role) for r in (first, second)]
+    sent = {command[2]: json.loads(stdin)["config"]["snowflake"]["config"]
+            for command, stdin in host.inputs if command[1].endswith("start_agent_container.sh")}
+    for r in (first, second):
+        assert (sent[r.rollout_id]["username"], sent[r.rollout_id]["password"], sent[r.rollout_id]["role"]) == (
+            r.login.username, r.login.password, r.login.role)
     every_argument = " ".join(word for command in host.commands for word in command)
     assert first.login.password not in every_argument and second.login.password not in every_argument
     # Callers get the passwords so they can blank them out of anything they save.
-    assert builder.secrets == [first.login.password, second.login.password]
+    assert sorted(builder.secrets) == sorted([first.login.password, second.login.password])
 
 
 def test_the_content_check_signs_in_as_the_rollout_being_graded(world):
@@ -146,6 +188,74 @@ def test_several_commands_in_one_reply_run_one_after_another(world):
              for i, c in enumerate(["first", "second"])]
     run(env.message_env.step({"role": "assistant", "content": "", "tool_calls": calls}))
     assert events == ["start first", "end first", "start second", "end second"]
+
+
+def test_a_groups_rollouts_are_started_side_by_side(world):
+    builder, _, destination, airbyte = world
+    builder.host, builder.group_size = SlowHost(together=4), 4
+    envs = run(builder.make_envs())
+    assert len(envs) == 4 and builder.host.most_at_once["start_agent_container.sh"] == 4
+    # Each still got a database, a workspace and a container of its own.
+    assert len(destination.databases) == len(airbyte.workspaces) == len({r.sandbox.container for r in builder.rollouts}) == 4
+
+
+def test_when_one_start_fails_the_others_finish_first_and_nothing_is_left(world):
+    """The caller cleans up as soon as make_envs raises. A start still under way then would
+    create its container after the cleanup, and leave it behind."""
+    builder, _, destination, airbyte = world
+    host = builder.host = SlowHost()
+    builder.group_size, host.fail_first_start = 4, True
+    with pytest.raises(RuntimeError, match="could not start the container"):
+        run(builder.make_envs())
+    assert host.running_now["start_agent_container.sh"] == 0             # nothing is still starting
+    assert len(builder.rollouts) == 4 and len(destination.databases) == 4
+    assert sum(r.sandbox is not None for r in builder.rollouts) == 3     # the other three did start
+    run(builder.cleanup())
+    assert destination.databases == set() and airbyte.workspaces == set()
+    assert len(host.scripts_run("remove_rollout.sh")) == 4 and builder.rollouts == []
+
+
+def test_a_run_stopped_while_rollouts_are_being_set_up_leaves_nothing_behind(world):
+    """Creating a rollout's database happens in a thread, and a thread cannot be stopped. If the
+    start were abandoned at that moment, the database would appear afterwards with nobody knowing."""
+    import threading
+    builder, _, destination, airbyte = world
+    host = builder.host = SlowHost()
+    builder.group_size = 3
+    create = destination.create_rollout_space
+    creating, go_on = threading.Semaphore(0), threading.Event()
+
+    def held_create(database, task):
+        creating.release()                      # this creation is under way ...
+        assert go_on.wait(timeout=30)           # ... and stays so until the test lets it finish
+        return create(database, task)
+
+    destination.create_rollout_space = held_create
+
+    async def stop_during_setup():
+        setting_up = asyncio.ensure_future(builder.make_envs())
+        for _ in range(3):                      # wait until all three databases are being created
+            assert await asyncio.to_thread(creating.acquire, timeout=30)
+        assert destination.databases == set()   # none exists yet
+        setting_up.cancel()
+        await asyncio.sleep(0)                  # the cancellation has reached make_envs
+        go_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await setting_up
+        # Every start was left to finish, so all of it is on record ...
+        assert len(destination.databases) == 3 and all(r.login and r.sandbox for r in builder.rollouts)
+        await builder.cleanup()                 # ... and all of it is removed.
+
+    run(stop_during_setup())
+    assert destination.databases == set() and airbyte.workspaces == set()
+    assert len(host.scripts_run("remove_rollout.sh")) == 3
+
+
+def test_the_sources_are_looked_at_once_per_group(world):
+    builder, host, *_ = world
+    run(builder.make_envs())
+    assert len([c for c in host.commands if c[-2].endswith("source_fingerprint.py")]) == 1
+    assert {r.sources_at_start for r in builder.rollouts} == {host.source_fingerprint}
 
 
 # ---------------------------------------------------------------------------
@@ -226,9 +336,23 @@ def test_after_a_source_changed_no_later_group_of_the_run_is_started(world):
     later_group = EltEnvGroupBuilder(task=TASK, group_size=2, model_name="any", host=host, destination=destination,
                                      airbyte=airbyte, ground_truth_dir=builder.ground_truth_dir,
                                      sources_seen=builder.sources_seen)
+    databases_before = set(destination.databases)
     with pytest.raises(SourcesChanged, match="reload it"):
         run(later_group.make_envs())
-    run(later_group.cleanup()); run(builder.cleanup())
+    # Noticed before anything was created for the later group.
+    assert later_group.rollouts == [] and destination.databases == databases_before
+    run(builder.cleanup())
+
+
+def test_the_environments_own_time_is_logged_with_the_grade(world):
+    """Setting up and grading, part by part, so a run shows where the environment itself spends time."""
+    builder, *_ = world
+    env = run(builder.make_envs())[0]
+    metrics = run(env.message_env.step(FINISHED)).metrics
+    for part in ("setup_fingerprint_seconds", "setup_warehouse_seconds", "setup_airbyte_seconds",
+                 "setup_container_seconds", "grading_fingerprint_seconds", "grading_tables_seconds",
+                 "grading_airbyte_seconds", "grading_models_seconds"):
+        assert metrics[part] >= 0.0
 
 
 def test_a_rollout_stopped_by_the_turn_limit_is_still_graded(world):
@@ -249,7 +373,7 @@ def test_cleanup_removes_everything_without_any_grading(world):
     ids = [r.rollout_id for r in builder.rollouts]
     run(builder.cleanup())
     assert destination.databases == set() and airbyte.workspaces == set()
-    assert [c[2] for c in host.scripts_run("remove_rollout.sh")] == ids
+    assert sorted(c[2] for c in host.scripts_run("remove_rollout.sh")) == sorted(ids)
     assert builder.rollouts == []
 
 
@@ -264,14 +388,57 @@ def test_cleanup_covers_rollouts_from_a_retry(world):
     assert len(host.scripts_run("remove_rollout.sh")) == 4
 
 
-def test_cleanup_covers_a_rollout_whose_setup_stopped_half_way(world):
+def test_cleanup_covers_rollouts_whose_setup_stopped_half_way(world):
     builder, host, destination, airbyte = world
     host.fail_container_start = True
     with pytest.raises(RuntimeError, match="could not start the container"):
         run(builder.make_envs())
-    assert len(destination.databases) == 1 and len(airbyte.workspaces) == 1    # made before the failure
+    # The group's rollouts start side by side, so both got as far as the container.
+    assert len(destination.databases) == 2 and len(airbyte.workspaces) == 2
+    assert all(r.sandbox is None for r in builder.rollouts)
     run(builder.cleanup())
     assert destination.databases == set() and airbyte.workspaces == set()
+
+
+def test_cleanup_covers_a_database_whose_creation_failed_part_way(world):
+    """Creating a rollout's space is several statements. If one in the middle fails, the database
+    made by the first is there although no login was ever handed back."""
+    builder, _, destination, airbyte = world
+
+    def create_then_fail(database, task):
+        destination.databases.add(database)
+        raise ConnectionError("lost the warehouse after `create database`")
+
+    destination.create_rollout_space = create_then_fail
+    with pytest.raises(ConnectionError):
+        run(builder.make_envs())
+    assert len(destination.databases) == 2 and all(r.login is None for r in builder.rollouts)
+    run(builder.cleanup())
+    assert destination.databases == set() and airbyte.workspaces == set()
+
+
+def test_rollouts_are_removed_side_by_side_and_each_ones_steps_stay_in_order(world):
+    builder, _, destination, airbyte = world
+    host = builder.host = SlowHost(together=4)
+    builder.group_size = 4
+    run(builder.make_envs())
+    order: list[str] = []
+    delete_workspace, drop = airbyte.delete_workspace, destination.drop_rollout_space
+
+    async def noting_delete(workspace):
+        order.append("workspace " + workspace.rsplit("-", 1)[-1].upper())
+        await delete_workspace(workspace)
+
+    def noting_drop(database):
+        order.append("database " + database.rsplit("_", 1)[-1])
+        drop(database)
+
+    airbyte.delete_workspace, destination.drop_rollout_space = noting_delete, noting_drop
+    run(builder.cleanup())
+    assert host.most_at_once["remove_rollout.sh"] == 4
+    for unique in {entry.split()[1] for entry in order}:        # per rollout: workspace first, then database
+        assert order.index("workspace " + unique) < order.index("database " + unique)
+    assert destination.databases == set() and airbyte.workspaces == set() and builder.cleanup_seconds > 0
 
 
 def test_cleanup_never_raises(world):

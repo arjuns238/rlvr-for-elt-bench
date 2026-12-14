@@ -24,9 +24,10 @@ import asyncio
 import contextlib
 import json
 import logging
+import time
 import uuid
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
@@ -92,17 +93,32 @@ class BashTool:
         }))
 
 
+class Stopwatch:
+    """Seconds spent in each named part of some work: call `lap(name)` when a part ends."""
+
+    def __init__(self) -> None:
+        self.seconds: dict[str, float] = {}
+        self._last = time.monotonic()
+
+    def lap(self, name: str) -> None:
+        now = time.monotonic()
+        self.seconds[name] = self.seconds.get(name, 0.0) + now - self._last
+        self._last = now
+
+
 @dataclass
 class Rollout:
     """What one rollout owns. Filled in as each piece is created, so that
     cleanup can remove exactly what exists if setting up stops half way."""
     rollout_id: str
     database: str
+    space_requested: bool = False          # the warehouse was asked for a database (it may exist even if that failed)
     login: RolloutLogin | None = None      # set once the database and its login exist
     sources_at_start: str = ""             # fingerprint of the task's sources when the rollout began
     api_connector: str = ""                # id of the benchmark's API connector in this rollout's Airbyte workspace
     airbyte_workspace: str | None = None
     sandbox: DockerSandbox | None = None
+    seconds: dict[str, float] = field(default_factory=dict)   # where the environment's own time went, part by part
 
 
 class EltEnvGroupBuilder(EnvGroupBuilder):
@@ -157,6 +173,7 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         # Every warehouse password handed to a rollout, so that callers can blank
         # them out of transcripts. The logins themselves are dropped in cleanup.
         self.secrets: list[str] = []
+        self.cleanup_seconds = 0.0          # time spent removing this builder's rollouts, all together
 
     # ---- setting up -------------------------------------------------------
 
@@ -165,9 +182,38 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(self.model_name)
         renderer = get_renderer(renderer_name, tokenizer)
 
+        # Rollouts of a task read the same source databases, in this group and in later ones.
+        # If an earlier rollout changed a source, nothing started now could load the right data.
+        # Looked at once for the whole group, before anything is created.
+        watch = Stopwatch()
+        sources_now = await self._source_fingerprint()
+        if sources_now != self.sources_seen.setdefault(self.task, sources_now):
+            raise SourcesChanged(f"a source of {self.task} is not what it was when this run started; "
+                                 f"reload it (scripts/vm/start_sources.sh {self.task}) and start again")
+        watch.lap("setup_fingerprint_seconds")
+
+        # The group's rollouts are started side by side: each has a database, a workspace, a
+        # folder and a container of its own, so the starts share nothing. Every start is left
+        # to finish or fail before a failure is passed on, because the caller then cleans up,
+        # and that must not happen while another start is still creating things.
+        starting = asyncio.ensure_future(asyncio.gather(
+            *(self._start_rollout(sources_now) for _ in range(self.group_size)), return_exceptions=True))
+        try:
+            started = await asyncio.shield(starting)
+        except asyncio.CancelledError:
+            # The run is being stopped (a time limit, Ctrl-C) in the middle of setting up. A start
+            # that is abandoned half way has made things that are not on record yet: a database
+            # is created in a thread that cannot be stopped, a container by a script on the VM.
+            # So the starts are left to finish first; cleanup then knows about everything.
+            await starting
+            raise
+        failures = [outcome for outcome in started if isinstance(outcome, BaseException)]
+        if failures:
+            raise failures[0]
+
         envs = []
-        for _ in range(self.group_size):
-            rollout = await self._start_rollout()
+        for rollout in started:
+            rollout.seconds.update(watch.seconds)
             bash_tool = BashTool(rollout.sandbox, self.command_timeout)
             envs.append(build_agent_tool_env(
                 renderer=renderer,
@@ -184,25 +230,23 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
             ))
         return envs
 
-    async def _start_rollout(self) -> Rollout:
+    async def _start_rollout(self, sources_at_start: str) -> Rollout:
         unique = uuid.uuid4().hex[:8]
-        rollout = Rollout(rollout_id=f"{self.task}-{unique}", database=f"ELT_ROLLOUT_{unique}".upper())
+        rollout = Rollout(rollout_id=f"{self.task}-{unique}", database=f"ELT_ROLLOUT_{unique}".upper(),
+                          sources_at_start=sources_at_start)
         self.rollouts.append(rollout)       # recorded first, so cleanup knows about it whatever happens next
-
-        # Rollouts of a task read the same source databases, in this group and in later ones.
-        # If an earlier rollout changed a source, nothing started now could load the right data.
-        rollout.sources_at_start = await self._source_fingerprint()
-        if rollout.sources_at_start != self.sources_seen.setdefault(self.task, rollout.sources_at_start):
-            raise SourcesChanged(f"a source of {self.task} is not what it was when this run started; "
-                                 f"reload it (scripts/vm/start_sources.sh {self.task}) and start again")
+        watch = Stopwatch()
+        rollout.space_requested = True
         rollout.login = await asyncio.to_thread(self.destination.create_rollout_space, rollout.database, self.task)
         self.secrets.append(rollout.login.password)
+        watch.lap("setup_warehouse_seconds")
         rollout.airbyte_workspace = await self.airbyte.create_workspace(rollout.rollout_id)
         task_config = official.task_config(self.task, self.destination.name)
         airbyte_values = {"workspace_id": rollout.airbyte_workspace}
         if "custom_api" in task_config:     # tables behind the benchmark's REST API need its connector
             rollout.api_connector = await self.airbyte.publish_api_connector(rollout.airbyte_workspace)
             airbyte_values["custom_api_definition_id"] = rollout.api_connector
+        watch.lap("setup_airbyte_seconds")
 
         # The script copies the task's files into a fresh folder, writes this
         # rollout's values into its config.yaml (the warehouse says which: its
@@ -223,6 +267,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         if started.exit_code != 0:
             raise RuntimeError(f"could not start the container for {rollout.rollout_id}: {started.stderr[-500:]}")
         rollout.sandbox = DockerSandbox(self.host, container=f"agent-{rollout.rollout_id}", workdir=WORKDIR)
+        watch.lap("setup_container_seconds")
+        rollout.seconds.update(watch.seconds)
         return rollout
 
     def _initial_messages(self, rollout: Rollout, renderer, bash_tool: BashTool) -> list[Message]:
@@ -256,16 +302,20 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         """Collect what the rollout left behind and score it. Changes nothing."""
         # If a source changed while this rollout ran (its own doing or a sibling's),
         # its content check would be against the wrong data.
+        watch = Stopwatch()
         if await self._source_fingerprint() != rollout.sources_at_start:
             raise GradingFailed(f"a source of {self.task} changed while {rollout.rollout_id} was running; "
                                 "reload it (scripts/vm/start_sources.sh) before the next group")
 
+        watch.lap("grading_fingerprint_seconds")
         tables = await asyncio.to_thread(self.destination.check_source_tables, rollout.database, self.task, rollout.login)
+        watch.lap("grading_tables_seconds")
 
         evidence = await self.airbyte.evidence(rollout.airbyte_workspace)
         declared = declared_sources(official.task_config(self.task, self.destination.name), rollout.api_connector)
         syncs = syncs_from_evidence(
             evidence, lambda settings: self.destination.wrote_into(settings, rollout.database), declared)
+        watch.lap("grading_airbyte_seconds")
 
         models = []
         for name, gold in official.ground_truth_models(self.ground_truth_dir / self.task).items():
@@ -279,6 +329,7 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
             models.append(DataModel(name, tuple(official.sort_keys(self.task, name)), gold, candidate, unreadable, problem))
         if not models:
             raise GradingFailed(f"no ground truth for {self.task} under {self.ground_truth_dir}")
+        watch.lap("grading_models_seconds")
 
         result = grade(tables, models, syncs)
         self.grades[rollout.rollout_id] = result
@@ -288,6 +339,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
             "airbyte_sync_seconds_max": max(durations, default=0.0),
             # How often the gateway refused to keep a source the task does not declare. Logged, not rewarded.
             "airbyte_sources_refused": float(await self._sources_refused(rollout)),
+            # Where the environment's own time went for this rollout: setting it up, and this grading.
+            **rollout.seconds, **watch.seconds,
         }
         if self.records_dir:
             folder = self.records_dir / rollout.rollout_id
@@ -339,16 +392,23 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         cancelled. It does not depend on grading having happened, and it never
         raises: each step is tried on its own and a failure is only logged.
         """
-        for rollout in self.rollouts:
-            await self._try(f"keep the network record of {rollout.rollout_id}", self._save_network_record(rollout))
-            await self._try(f"remove container and files of {rollout.rollout_id}", self._remove_on_host(rollout))
-            if rollout.airbyte_workspace:
-                await self._try(f"remove Airbyte workspace of {rollout.rollout_id}",
-                                self.airbyte.delete_workspace(rollout.airbyte_workspace))
-            if rollout.login is not None:
-                await self._try(f"drop database and login of {rollout.rollout_id}",
-                                asyncio.to_thread(self.destination.drop_rollout_space, rollout.database))
+        started = time.monotonic()
+        # Rollouts are removed side by side, as they were started; one rollout's steps stay in order.
+        await asyncio.gather(*(self._remove(rollout) for rollout in self.rollouts))
+        if self.rollouts:
+            self.cleanup_seconds += time.monotonic() - started
         self.rollouts.clear()
+
+    async def _remove(self, rollout: Rollout) -> None:
+        """Remove what one rollout owns. Never raises."""
+        await self._try(f"keep the network record of {rollout.rollout_id}", self._save_network_record(rollout))
+        await self._try(f"remove container and files of {rollout.rollout_id}", self._remove_on_host(rollout))
+        if rollout.airbyte_workspace:
+            await self._try(f"remove Airbyte workspace of {rollout.rollout_id}",
+                            self.airbyte.delete_workspace(rollout.airbyte_workspace))
+        if rollout.space_requested:         # also when creating it failed part way: dropping what is not there is harmless
+            await self._try(f"drop database and login of {rollout.rollout_id}",
+                            asyncio.to_thread(self.destination.drop_rollout_space, rollout.database))
 
     async def _remove_on_host(self, rollout: Rollout) -> None:
         removed = await self.host.run(["bash", f"{self.host_scripts}/remove_rollout.sh", rollout.rollout_id], timeout=120)

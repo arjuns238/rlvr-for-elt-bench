@@ -26,6 +26,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Sequence
@@ -163,6 +164,20 @@ def task_config(task: str, destination: str) -> dict:
     """
     folder = _module(DESTINATIONS_FILE).get_destination(destination).benchmark_dir
     return yaml.safe_load((benchmark_dir() / folder / task / "config.yaml").read_text())
+
+
+def data_model_names(task: str, destination: str) -> list[str]:
+    """The data models a task asks for, by name, e.g. ["positions", "locations"].
+
+    From elt-bench/<destination>/<task>/data_model.yaml, the file a rollout is
+    given. Grading does not use this list: like the official grader it takes
+    the models from the ground-truth files (`ground_truth_models`).
+    """
+    folder = _module(DESTINATIONS_FILE).get_destination(destination).benchmark_dir
+    text = (benchmark_dir() / folder / task / "data_model.yaml").read_text()
+    # Read line by line: a few of these files have an unquoted colon inside a description,
+    # which a YAML parser rejects. Models are the list items directly under `models:`.
+    return re.findall(r"^  - name:\s*(\S+)\s*$", text, flags=re.MULTILINE)
 
 
 @functools.cache

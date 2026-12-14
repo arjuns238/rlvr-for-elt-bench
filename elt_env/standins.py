@@ -20,9 +20,11 @@ That is enough to run whole rollouts through the real environment code and
 the real reward, and get different rewards for different behaviour, with
 nothing real behind it (tests/test_integration.py).
 
-The made-up task reuses the names of the real human_resources task, because
-the environment reads the list of source tables and the task instruction from
-the ELT-Bench checkout.
+The stand-ins work for any of the benchmark's tasks and any of its warehouse
+names: which tables and data models a task has, where each table must come
+from and what the model is told are all read from the ELT-Bench checkout, as
+for a real rollout. Only the data is made up: every data model's ground truth
+is the same two-row table, and a "right" model is a copy of it.
 """
 
 from __future__ import annotations
@@ -35,8 +37,7 @@ from elt_env.destination import RolloutLogin
 from elt_env.reward import IDENTICAL, MISSING, UNCHECKED, SourceTable
 from elt_env.sandbox import HostResult
 
-TASK = "human_resources"
-SOURCE_TABLE_ROWS = {"employee": 25, "location": 8, "position": 4}
+TASK = "human_resources"     # the task the tests and the scripts' --stand-ins mode use unless told otherwise
 # One small table stands in for every data model's ground truth and for what the rollout built.
 GOLD = pd.DataFrame({"ID": ["1", "2"], "NAME": ["a", "b"]})
 
@@ -102,11 +103,16 @@ class StandInHost:
 
 
 class StandInDestination:
-    """Stands in for the warehouse: remembers which databases exist and what is in them."""
-    name = "snowflake"
+    """Stands in for the warehouse: remembers which databases exist and what is in them.
 
-    def __init__(self, stack: SimulatedStack | None = None):
+    `name` is the benchmark's name for the warehouse being stood in for. It
+    decides which of the benchmark's task folders, config sections and prompt
+    wordings the environment uses.
+    """
+
+    def __init__(self, stack: SimulatedStack | None = None, name: str = "snowflake"):
         self.stack = stack
+        self.name = name
         self.databases: set[str] = set()
         self.tables_loaded = True
         self.models_built = True
@@ -115,19 +121,17 @@ class StandInDestination:
         # When set, about half the rollouts "build" their data models and half do not,
         # decided by the database name, so that a group's rewards differ.
         self.mixed_results = False
-        self.last_created: str | None = None
 
     def create_rollout_space(self, database, task):
         self.databases.add(database)
-        self.last_created = database
         return RolloutLogin(f"{database}_USER", f"stand-in-password-of-{database}", f"{database}_ROLE")
 
     def rollout_spaces(self):
         return sorted(self.databases)
 
     def agent_config(self, database, task, login):
-        return {"snowflake": {"config": {"database": database, "schema": task, "username": login.username,
-                                         "password": login.password, "role": login.role}}}
+        return {self.name: {"config": {"database": database, "schema": task, "username": login.username,
+                                       "password": login.password, "role": login.role}}}
 
     def wrote_into(self, airbyte_destination, database):
         return (airbyte_destination or {}).get("database") == database
@@ -143,12 +147,13 @@ class StandInDestination:
 
     def check_source_tables(self, database, task, login):
         self.checked_with = login
+        asked_for = official.source_table_rows(task)
         if self.stack is not None:
             present = self.stack.tables.get(database, set())
             return [SourceTable(name, rows, IDENTICAL if name in present else MISSING)
-                    for name, rows in SOURCE_TABLE_ROWS.items()]
+                    for name, rows in asked_for.items()]
         verdict = UNCHECKED if self.check_fails else IDENTICAL if self.tables_loaded else MISSING
-        return [SourceTable(name, rows, verdict) for name, rows in SOURCE_TABLE_ROWS.items()]
+        return [SourceTable(name, rows, verdict) for name, rows in asked_for.items()]
 
     def fetch_data_model(self, database, task, model):
         if self.model_error:
@@ -166,10 +171,11 @@ class StandInDestination:
 class StandInAirbyte:
     """Stands in for Airbyte: hands out workspaces and reports one good sync per table.
 
-    It is not told which database a workspace's rollout has. Given the
-    stand-in destination, it takes the database that was created just before
-    the workspace, which is the order the environment sets a rollout up in.
-    A test can also set `database_of_workspace` itself.
+    It is not told which database a workspace's rollout has, so it works it
+    out from the workspace's name: the environment names a rollout's workspace
+    after the rollout, which is named <task>-<id>, and its database after the
+    same id (env._start_rollout). A test can also set `database_of_workspace`
+    itself.
     """
     script = "airbyte_jobs.sh"
 
@@ -181,8 +187,7 @@ class StandInAirbyte:
     async def create_workspace(self, name):
         workspace = f"workspace-of-{name}"
         self.workspaces.add(workspace)
-        if self.destination is not None and self.destination.last_created:
-            self.database_of_workspace[workspace] = self.destination.last_created
+        self.database_of_workspace[workspace] = "ELT_ROLLOUT_" + name.rsplit("-", 1)[-1].upper()
         return workspace
 
     async def delete_workspace(self, workspace_id):
@@ -193,19 +198,23 @@ class StandInAirbyte:
 
     async def evidence(self, workspace_id):
         database = self.database_of_workspace[workspace_id]
-        synced = SOURCE_TABLE_ROWS if self.destination is None or self.destination.stack is None \
+        task = workspace_id.removeprefix("workspace-of-").rsplit("-", 1)[0]
+        warehouse = self.destination.name if self.destination is not None else "snowflake"
+        rows = official.source_table_rows(task)
+        synced = rows if self.destination is None or self.destination.stack is None \
             else self.destination.stack.synced.get(database, [])
-        # Each table's source is exactly the one the task declares for it.
-        declared = declared_sources(official.task_config(TASK, "snowflake"))
+        # Each table's source is exactly the one the task declares for it. A table behind the
+        # benchmark's API comes from the connector published into this rollout's workspace.
+        declared = {table.lower(): rule for table, rule in declared_sources(
+            official.task_config(task, warehouse), await self.publish_api_connector(workspace_id)).items()}
         return {
-            "connections": [{"connectionId": f"c-{t}", "sourceId": f"s-{t}", "destinationId": "d"}
-                            for t in SOURCE_TABLE_ROWS],
-            "sources": [{"sourceId": f"s-{t}", **source_like(declared[t])} for t in SOURCE_TABLE_ROWS],
+            "connections": [{"connectionId": f"c-{t}", "sourceId": f"s-{t}", "destinationId": "d"} for t in rows],
+            "sources": [{"sourceId": f"s-{t}", **source_like(declared[t.lower()])} for t in rows],
             "destinations": [{"destinationId": "d", "configuration": {"database": database}}],
             "job_details": [{"job": {"configType": "sync", "configId": f"c-{t}", "status": "succeeded"},
                              "attempts": [{"attempt": {"streamStats": [
-                                 {"streamName": t, "stats": {"recordsCommitted": SOURCE_TABLE_ROWS[t]}}]}}]}
-                            for t in synced if t in SOURCE_TABLE_ROWS],
+                                 {"streamName": t, "stats": {"recordsCommitted": rows[t]}}]}}]}
+                            for t in synced if t in rows],
         }
 
 
@@ -221,10 +230,10 @@ def source_like(rule: dict) -> dict:
     return {"definitionId": rule["connector"], "configuration": configuration}
 
 
-def write_stand_in_ground_truth(folder) -> None:
-    """Write the stand-in ground truth for the task's two data models under `folder`."""
+def write_stand_in_ground_truth(folder, task: str = TASK, warehouse: str = "snowflake") -> None:
+    """Write the stand-in ground truth for each of the task's data models under `folder`."""
     from pathlib import Path
-    task_folder = Path(folder) / TASK
+    task_folder = Path(folder) / task
     task_folder.mkdir(parents=True, exist_ok=True)
-    for model in ("locations", "positions"):
+    for model in official.data_model_names(task, warehouse):
         GOLD.to_csv(task_folder / f"{model}.csv", index=False)
