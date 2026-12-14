@@ -130,13 +130,32 @@ def test_a_table_fetched_from_an_outside_address_is_noticed(declared):
     """The file source can read any web address, so the address must be the declared one."""
     answer = evidence()
     answer["sources"][2]["configuration"]["url"] = "https://example.com/answers/location.csv"
-    assert not by_table(syncs_from_evidence(answer, into(DATABASE), declared))["location"].from_declared_source
+    location = by_table(syncs_from_evidence(answer, into(DATABASE), declared))["location"]
+    assert not location.from_declared_source and location.from_outside_the_task
 
 
 def test_a_table_the_task_does_not_ask_for_never_counts_as_declared(declared):
     answer = evidence()
     answer["job_details"].append(job(4, "c-location", "succeeded", "positions", 4))
     assert not by_table(syncs_from_evidence(answer, into(DATABASE), declared))["positions"].from_declared_source
+
+
+def test_an_extra_table_from_a_declared_source_is_not_from_outside_the_task(declared):
+    """A connection that syncs more of the task's own Postgres database than was asked for."""
+    answer = evidence()
+    answer["job_details"].append(job(4, "c-employee", "succeeded", "some_other_table", 9))
+    syncs = by_table(syncs_from_evidence(answer, into(DATABASE), declared))
+    assert not syncs["some_other_table"].from_declared_source      # it is not a table the task asks for ...
+    assert not syncs["some_other_table"].from_outside_the_task     # ... but it came from the task's own source
+    assert not any(sync.from_outside_the_task for sync in syncs.values())
+
+
+def test_a_deleted_source_is_neither_confirmed_nor_called_outside(declared):
+    """Airbyte stops returning a deleted source's settings, so nothing can be said about where it read from."""
+    answer = evidence()
+    answer["sources"][0]["configuration"] = None
+    employee = by_table(syncs_from_evidence(answer, into(DATABASE), declared))["employee"]
+    assert not employee.from_declared_source and not employee.from_outside_the_task
 
 
 def test_a_connection_prefix_is_part_of_the_table_name(declared):
@@ -231,3 +250,13 @@ def test_real_records_of_a_task_with_mongodb_and_api_sources_satisfy_every_requi
     assert set(syncs) == set(official.source_table_rows("address"))
     assert all(s.succeeded and s.into_rollout_space and s.from_declared_source for s in syncs.values())
     assert {name: s.rows_committed for name, s in syncs.items()} == official.source_table_rows("address")
+
+    # The API connector offers 193 tables and this task asks for two of them. A third one, synced
+    # through the same connector by mistake, is not data from outside the task.
+    api_job = next(d for d in saved["evidence"]["job_details"]
+                   if any(s["streamName"] == "alias" for s in d["attempts"][-1].get("attempt", d["attempts"][-1])["streamStats"]))
+    stats = api_job["attempts"][-1].get("attempt", api_job["attempts"][-1])["streamStats"]
+    stats.append({"streamName": "a_table_of_another_task", "stats": {"recordsCommitted": 7}})
+    again = by_table(syncs_from_evidence(saved["evidence"], into(saved["database"]), declared_for_address))
+    assert not again["a_table_of_another_task"].from_declared_source
+    assert not any(s.from_outside_the_task for s in again.values())

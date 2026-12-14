@@ -157,8 +157,10 @@ def syncs_from_evidence(evidence: dict, wrote_into_rollout: Callable[[dict | Non
     For such a job neither "wrote into this rollout's database" nor "read from
     a declared source" can be confirmed, so both are reported as false. A
     rollout that deletes its own pipeline before it ends therefore loses the
-    credit for loading.
+    credit for loading. "Read from outside the task" is also false for it:
+    that is said only of a source whose settings are on record.
     """
+    task_sources = set(declared.values())
     connections = {c["connectionId"]: c for c in evidence.get("connections", [])}
     sources = {s["sourceId"]: s for s in evidence.get("sources", [])}
     destinations = {d["destinationId"]: d for d in evidence.get("destinations", [])}
@@ -172,6 +174,8 @@ def syncs_from_evidence(evidence: dict, wrote_into_rollout: Callable[[dict | Non
         source = sources.get(connection.get("sourceId"))
         destination = destinations.get(connection.get("destinationId"), {})
         into_rollout_space = bool(wrote_into_rollout(destination.get("configuration")))
+        source_on_record = bool(source) and source.get("configuration") is not None
+        from_outside_the_task = source_on_record and not any(_source_matches(source, values) for values in task_sources)
         attempts = [a.get("attempt", a) for a in detail.get("attempts", [])]
         stream_stats = (attempts[-1].get("streamStats") or []) if attempts else []
         for stream in stream_stats:
@@ -182,7 +186,8 @@ def syncs_from_evidence(evidence: dict, wrote_into_rollout: Callable[[dict | Non
                 succeeded=job.get("status") == "succeeded",
                 rows_committed=int(stream.get("stats", {}).get("recordsCommitted") or 0),
                 into_rollout_space=into_rollout_space,
-                from_declared_source=_source_matches(source, declared.get(stream["streamName"]))))
+                from_declared_source=_source_matches(source, declared.get(stream["streamName"])),
+                from_outside_the_task=from_outside_the_task))
     return syncs
 
 

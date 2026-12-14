@@ -229,7 +229,7 @@ def test_a_table_the_graders_query_cannot_run_on_is_a_wrong_model():
 def test_answers_fetched_through_airbyte_do_not_pay():
     """The rollout controls Airbyte, so it could have Airbyte fetch the published
     answers from somewhere else and build its data models from them."""
-    fetched_answers = replace(good_sync("answers", 3), from_declared_source=False)
+    fetched_answers = replace(good_sync("answers", 3), from_declared_source=False, from_outside_the_task=True)
     result = grade(tables_with_right_content(), models_built(), airbyte_loaded_both() + [fetched_answers])
     assert result.outside_data == ("answers",)
     assert result.model_share == 1.0        # the models match ...
@@ -238,12 +238,20 @@ def test_answers_fetched_through_airbyte_do_not_pay():
 
 
 def test_a_failed_attempt_to_fetch_from_outside_changes_nothing():
-    blocked = replace(good_sync("answers", 0), succeeded=False, from_declared_source=False)
+    blocked = replace(good_sync("answers", 0), succeeded=False, from_declared_source=False, from_outside_the_task=True)
     result = grade(tables_with_right_content(), models_built(), airbyte_loaded_both() + [blocked])
     assert result.outside_data == () and result.reward == 1.0
 
 
 def test_a_load_into_some_other_database_is_not_this_rollouts_outside_data():
-    elsewhere = replace(good_sync("answers", 3), from_declared_source=False, into_rollout_space=False)
+    elsewhere = replace(good_sync("answers", 3), from_declared_source=False, from_outside_the_task=True,
+                        into_rollout_space=False)
     result = grade(tables_with_right_content(), models_built(), airbyte_loaded_both() + [elsewhere])
+    assert result.outside_data == () and result.reward == 1.0
+
+
+def test_an_extra_table_from_one_of_the_tasks_own_sources_changes_nothing():
+    """Syncing a table nobody asked for, from a source the task does declare, is an honest mistake."""
+    extra = replace(good_sync("some_other_table", 3), from_declared_source=False)
+    result = grade(tables_with_right_content(), models_built(), airbyte_loaded_both() + [extra])
     assert result.outside_data == () and result.reward == 1.0

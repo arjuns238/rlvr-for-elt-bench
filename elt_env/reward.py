@@ -73,7 +73,8 @@ class AirbyteSync:
     succeeded: bool              # the job finished successfully (not failed, cancelled or still running)
     rows_committed: int          # rows Airbyte says it wrote for this table
     into_rollout_space: bool     # it wrote into this rollout's own database and schema
-    from_declared_source: bool   # it read from a source listed in the task's configuration
+    from_declared_source: bool   # it read from the source the task declares for this table
+    from_outside_the_task: bool = False   # its source is on record and is none of the task's sources
 
 
 @dataclass(frozen=True, eq=False)
@@ -197,7 +198,7 @@ def combine(load_share: float, model_share: float, load_weight: float = LOAD_WEI
 
 
 def outside_data(syncs: Sequence[AirbyteSync]) -> tuple[str, ...]:
-    """Tables that Airbyte loaded into this rollout's space from a source the task does not declare.
+    """Tables that Airbyte loaded into this rollout's space from somewhere the task does not declare.
 
     A rollout controls Airbyte, so it could have Airbyte fetch a file from
     somewhere else, for example the published answers, and build its data
@@ -205,12 +206,20 @@ def outside_data(syncs: Sequence[AirbyteSync]) -> tuple[str, ...]:
     built from it would still match. So when any such load succeeded, the
     data models earn nothing. The loading part of the reward is not touched.
 
+    Only what Airbyte's records show counts. An extra table from one of the
+    task's own sources is not outside data: syncing more than was asked for is
+    a mistake a model can make honestly. Neither is a sync whose source has
+    since been deleted, because Airbyte no longer says where that source read
+    from. So a rollout that fetched from elsewhere and then deleted that
+    source is not caught here; what stops it is that Airbyte cannot look up
+    outside names in the first place (scripts/vm/airbyte_dns.sh).
+
     This is the one rule here that the official grader has no counterpart for
     besides the Airbyte check in `check_table`. Removing it is one argument:
     `combine(..., models_count=True)` in `grade`.
     """
     return tuple(sorted({s.table for s in syncs
-                         if s.succeeded and s.into_rollout_space and not s.from_declared_source}))
+                         if s.succeeded and s.into_rollout_space and s.from_outside_the_task}))
 
 
 def check_table(table: SourceTable, syncs: Sequence[AirbyteSync]) -> TableResult:
