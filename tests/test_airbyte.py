@@ -261,6 +261,23 @@ def test_every_benchmark_task_uses_only_verified_kinds_of_source():
     check_tasks_are_supported(tasks, "snowflake")
 
 
+def test_every_graded_table_of_every_task_has_a_source_it_must_come_from():
+    """The gateway keeps only sources that satisfy these rules, and the reward asks for them.
+    A table without a rule, or a rule without a connector, could never earn its credit."""
+    tasks = sorted(p.name for p in (official.benchmark_dir() / "elt-bench" / "snowflake").iterdir() if p.is_dir())
+    for task in tasks:
+        rules = declared_sources(official.task_config(task, "snowflake"), api_connector="connector-of-the-rollout")
+        graded = {table.lower() for table in official.source_table_rows(task)}
+        assert graded == {table.lower() for table in rules}, task
+        assert all(rule["connector"] for rule in rules.values()), task
+
+
+def test_a_table_spelled_with_other_capitals_is_still_the_declared_one(declared):
+    answer = evidence()
+    answer["job_details"][0] = job(1, "c-employee", "succeeded", "Employee", 25)
+    assert by_table(syncs_from_evidence(answer, into(DATABASE), declared))["Employee"].from_declared_source
+
+
 def test_a_task_with_an_unknown_kind_of_source_is_named():
     from elt_env.airbyte import unverified_source_kinds
     config = {"Airbyte": {}, "snowflake": {}, "postgres": {}, "kafka": {"config": {"tables": ["events"]}}}

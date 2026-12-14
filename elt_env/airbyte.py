@@ -88,6 +88,17 @@ def unverified_source_kinds(task_config: dict) -> list[str]:
     return [section for section in task_config if section not in VERIFIED_SOURCE_KINDS + NOT_SOURCES]
 
 
+# Airbyte's own ids for the four connectors ELT-Bench uses besides its API connector. They are
+# the same on every Airbyte installation. A task's config.yaml normally lists them, but two of
+# the 100 tasks (menu, music_platform_2) have S3 tables and no s3_definition_id; these fill in.
+AIRBYTE_CONNECTORS = {
+    "postgres_definition_id": "decd338e-5647-4c0b-adf4-da0e75f5a750",
+    "mongodb_definition_id": "b2e713cd-cc36-4c0a-b5bd-b47cb8a0561e",
+    "s3_definition_id": "69589781-7828-43c5-9f63-8925b1c1ccc2",
+    "files_definition_id": "778daa7c-feaf-4db6-96f3-70fd645acc77",
+}
+
+
 def declared_sources(task_config: dict, api_connector: str = "") -> dict[str, dict]:
     """For each table a task asks for, the Airbyte source it has to be read through.
 
@@ -117,7 +128,7 @@ def declared_sources(task_config: dict, api_connector: str = "") -> dict[str, di
     The same rules are given to the rollout's Airbyte gateway
     (scripts/vm/airbyte_gateway.py), which refuses to keep any other source.
     """
-    connectors = task_config.get("Airbyte", {}).get("config", {})
+    connectors = {**AIRBYTE_CONNECTORS, **task_config.get("Airbyte", {}).get("config", {})}
     declared: dict[str, dict] = {}
     postgres = task_config.get("postgres", {}).get("config")
     if postgres:
@@ -198,6 +209,9 @@ def syncs_from_evidence(evidence: dict, wrote_into_rollout: Callable[[dict | Non
     that is said only of a source whose settings are on record.
     """
     task_sources = allowed_sources(declared)
+    # A task's config.yaml and Airbyte do not always spell a table with the same capitals
+    # (ice_hockey_draft: seasonstatus / SeasonStatus), and the warehouse does not care.
+    declared_for = {table.lower(): rule for table, rule in declared.items()}
     connections = {c["connectionId"]: c for c in evidence.get("connections", [])}
     sources = {s["sourceId"]: s for s in evidence.get("sources", [])}
     destinations = {d["destinationId"]: d for d in evidence.get("destinations", [])}
@@ -223,7 +237,7 @@ def syncs_from_evidence(evidence: dict, wrote_into_rollout: Callable[[dict | Non
                 succeeded=job.get("status") == "succeeded",
                 rows_committed=int(stream.get("stats", {}).get("recordsCommitted") or 0),
                 into_rollout_space=into_rollout_space,
-                from_declared_source=source_matches(source, declared.get(stream["streamName"])),
+                from_declared_source=source_matches(source, declared_for.get(stream["streamName"].lower())),
                 from_outside_the_task=from_outside_the_task))
     return syncs
 
