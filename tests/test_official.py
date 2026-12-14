@@ -13,9 +13,9 @@ from elt_env.reward import IDENTICAL, DataModel, SourceTable, grade
 def other_checkout(tmp_path, monkeypatch):
     """Point the project at an empty stand-in for the ELT-Bench checkout."""
     monkeypatch.setenv("ELT_BENCH_DIR", str(tmp_path))
-    official.comparator.cache_clear()
+    official._module.cache_clear()
     yield tmp_path
-    official.comparator.cache_clear()   # so later tests load the real one again
+    official._module.cache_clear()   # so later tests load the real one again
 
 
 def test_a_missing_checkout_says_how_to_get_it(other_checkout):

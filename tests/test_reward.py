@@ -212,3 +212,11 @@ def test_no_reward_when_a_model_could_not_be_read():
     result = grade(tables_with_right_content(), models, airbyte_loaded_both())
     assert result.reward is None
     assert result.could_not_grade == ("model positions: warehouse timed out",)
+
+
+def test_a_table_the_graders_query_cannot_run_on_is_a_wrong_model():
+    models = models_built()
+    models[0] = replace(models[0], candidate=None, problem="the grader's query failed on this table: no POSITION_ID")
+    result = grade(tables_with_right_content(), models, airbyte_loaded_both())
+    assert result.reward == 0.75                        # graded, and counted as a wrong model
+    assert "no POSITION_ID" in result.models[0].reason

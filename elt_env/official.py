@@ -1,12 +1,14 @@
-"""The parts of the official ELT-Bench grader that this project reuses unchanged.
+"""The parts of the official ELT-Bench code that this project reuses unchanged.
 
 A data model counts as right exactly when the benchmark's own comparison
-function says so. To keep that true, the function is imported from a checkout
-of the benchmark and is never reimplemented here.
+function says so, a source table counts as loaded when the benchmark's own
+content check says so, and the model is given the benchmark's own task
+instruction. To keep that true, all of it is taken from a checkout of the
+benchmark and none of it is reimplemented here.
 
 Everything that touches the checkout lives in this one file. How the checkout
 is obtained (a clone under third_party/, or a copy kept in this repository)
-can therefore change without touching the reward.
+can therefore change without touching anything else.
 
 The checkout is looked for in third_party/ELT-Bench, or wherever the
 environment variable ELT_BENCH_DIR points. To get it:
@@ -17,24 +19,40 @@ environment variable ELT_BENCH_DIR points. To get it:
 
 from __future__ import annotations
 
+import ast
 import functools
 import hashlib
 import importlib.util
 import io
 import json
 import os
+import sys
 from pathlib import Path
 from typing import Sequence
 
 import pandas as pd
+import yaml
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# The comparison code this project was checked against. If the file in the
-# checkout is a different version, loading stops instead of grading with
-# rules nobody here has looked at.
+# The files this project runs or reads rules from, and the versions it was
+# checked against. If a file in the checkout is a different version, loading
+# stops instead of grading with rules nobody here has looked at.
 COMPARATOR_FILE = "evaluation/eva_stage2.py"
-COMPARATOR_SHA256 = "a32084b77e6f72b88217c99ce807a57c83e50d22405545c54461f2d740b82e26"
+CONNECTORS_FILE = "evaluation/db_connectors.py"
+CONTENT_CHECK_FILE = "evaluation/eva_stage1_stored.py"
+DESTINATIONS_FILE = "agents/common/warehouse.py"
+INSTRUCTION_FILE = "agents/claude_agent/run.py"
+NETWORK_GUARD_FILE = "agents/common/network_guard.py"
+PINNED_SHA256 = {
+    COMPARATOR_FILE: "a32084b77e6f72b88217c99ce807a57c83e50d22405545c54461f2d740b82e26",
+    CONNECTORS_FILE: "c2caca2cd434028d582f424491a9366e3acdd74008070e770fd0249099f9d0c2",
+    CONTENT_CHECK_FILE: "1d2d71d5781b22e29958187e6be11748b361b0d314ac04662929f5c838c0a463",
+    DESTINATIONS_FILE: "02f6b0f353bb604db4d13f9402ccc88784425a06ad92eda743b1d3e7b65bf0a3",
+    INSTRUCTION_FILE: "a5e781ff1720235a3ea47b659c67d808e62794ddc3bcf30fb581daf72f634f39",
+    NETWORK_GUARD_FILE: "14f6918ee99f25bdfa8e91ee4f1f0ed13798c0ce8c823b56bc95f5c5a9baa932",
+}
+COMPARATOR_SHA256 = PINNED_SHA256[COMPARATOR_FILE]
 
 
 def benchmark_dir() -> Path:
@@ -42,28 +60,54 @@ def benchmark_dir() -> Path:
     return Path(os.environ.get("ELT_BENCH_DIR", REPO_ROOT / "third_party" / "ELT-Bench"))
 
 
-@functools.cache
-def comparator():
-    """The benchmark's evaluation/eva_stage2.py, imported as a module.
-
-    It is loaded by file path so that the checkout's folders never go on
-    Python's import path, where a file could shadow a standard module.
-    """
-    path = benchmark_dir() / COMPARATOR_FILE
+def pinned_file(relative_path: str) -> Path:
+    """The full path of one reused file, after checking it is the expected version."""
+    path = benchmark_dir() / relative_path
     if not path.is_file():
         raise FileNotFoundError(
             f"{path} not found. Clone ELT-Bench as described at the top of {Path(__file__).name}, "
             "or point ELT_BENCH_DIR at an existing checkout.")
     found = hashlib.sha256(path.read_bytes()).hexdigest()
-    if found != COMPARATOR_SHA256:
+    if found != PINNED_SHA256[relative_path]:
         raise RuntimeError(
             f"{path} is not the version this project was checked against "
-            f"(sha256 {found[:12]}..., expected {COMPARATOR_SHA256[:12]}...).")
-    spec = importlib.util.spec_from_file_location("official_eva_stage2", path)
+            f"(sha256 {found[:12]}..., expected {PINNED_SHA256[relative_path][:12]}...).")
+    return path
+
+
+@functools.cache
+def _module(relative_path: str):
+    """One of the benchmark's Python files, imported as a module.
+
+    It is loaded by file path so that the checkout's folders never go on
+    Python's import path, where a file could shadow a standard module.
+    """
+    path = pinned_file(relative_path)
+    spec = importlib.util.spec_from_file_location("official_" + path.stem, path)
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module     # dataclasses in the file look their own module up by name
     spec.loader.exec_module(module)
     return module
 
+
+def comparator():
+    """The benchmark's evaluation/eva_stage2.py: the data-model comparison."""
+    return _module(COMPARATOR_FILE)
+
+
+def connectors():
+    """The benchmark's evaluation/db_connectors.py: how its grader reads each warehouse."""
+    return _module(CONNECTORS_FILE)
+
+
+def content_check_script() -> Path:
+    """The benchmark's source-table content check, to be run as a program."""
+    return pinned_file(CONTENT_CHECK_FILE)
+
+
+# ---------------------------------------------------------------------------
+# What a task asks for
+# ---------------------------------------------------------------------------
 
 @functools.cache
 def _evaluation_json(name: str) -> dict:
@@ -100,6 +144,88 @@ def ground_truth_models(task_folder: str | Path) -> dict[str, pd.DataFrame]:
     """
     return {path.stem: read_csv_as_text(path) for path in sorted(Path(task_folder).glob("*.csv"))}
 
+
+def evaluation_sql(task: str, model: str) -> str | None:
+    """The query the official grader uses to read one data model, if it has one.
+
+    From evaluation/sql/<task>/<model>.sql. When there is no such file the
+    official grader reads the whole table instead (eva_stage2.py lines 340-346).
+    """
+    path = benchmark_dir() / "evaluation" / "sql" / task / f"{model}.sql"
+    return path.read_text() if path.is_file() else None
+
+
+def task_config(task: str, destination: str) -> dict:
+    """What a task declares: its sources, and which table comes from which.
+
+    From elt-bench/<destination>/<task>/config.yaml in the checkout. The copy a
+    rollout is given can be edited by the rollout, so grading reads this one.
+    """
+    folder = _module(DESTINATIONS_FILE).get_destination(destination).benchmark_dir
+    return yaml.safe_load((benchmark_dir() / folder / task / "config.yaml").read_text())
+
+
+@functools.cache
+def _text_constant(relative_path: str, name: str) -> str:
+    """A text the benchmark defines as `NAME = "..."` at the top level of one of its files.
+
+    The files in question use packages this project does not install, so the
+    text is read out of the file without importing it.
+    """
+    tree = ast.parse(pinned_file(relative_path).read_text())
+    texts = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == name for t in node.targets):
+            try:
+                texts.append(ast.literal_eval(node.value))
+            except ValueError:      # written as """...""".strip(): take the text and strip it the same way
+                texts.append(ast.literal_eval(node.value.func.value).strip())
+    if len(texts) != 1 or not isinstance(texts[0], str):
+        raise RuntimeError(f"expected one text named {name} in {relative_path}, found {len(texts)}")
+    return texts[0]
+
+
+def _runner_text(name: str) -> str:
+    """A prompt text from the benchmark's own runner, agents/claude_agent/run.py."""
+    return _text_constant(INSTRUCTION_FILE, name)
+
+
+def network_instruction() -> str:
+    """What the benchmark tells its agent when the container's internet access is closed
+    (`NETWORK_INSTRUCTION` in agents/common/network_guard.py; its runner appends it to
+    the system prompt, run.py line 771)."""
+    return _text_constant(NETWORK_GUARD_FILE, "NETWORK_INSTRUCTION")
+
+
+def system_prompt_intro(destination: str, container: str, image: str, network: str, workdir: str) -> str:
+    """The benchmark's system prompt for its agent, up to where it lists its tools.
+
+    The rest of the official text describes the Claude agent's own tools (Read,
+    Write, Edit, ...), which a rollout here does not have, so the caller adds
+    its own description of the tools it does give.
+    """
+    template = _runner_text("SYSTEM_PROMPT_TEMPLATE").split("TOOL USAGE:")[0]
+    adapted = _module(DESTINATIONS_FILE).adapt_prompt(template, destination)
+    return adapted.format(container=container, image=image, network=network, container_workdir=workdir).strip()
+
+
+def task_instruction(task: str, destination: str) -> str:
+    """The first message the benchmark's own runner gives its agent for a task.
+
+    The text is `TASK_INSTRUCTION` in agents/claude_agent/run.py, adapted to the
+    warehouse by `adapt_prompt` in agents/common/warehouse.py, behind the same
+    opening sentence the runner uses (run.py lines 806-810).
+    """
+    destinations = _module(DESTINATIONS_FILE)
+    display_name = destinations.get_destination(destination).display_name
+    return (f"Build the ELT pipeline for the `{task}` now. All configuration values "
+            f"(including the {display_name} namespace) must come from "
+            f"/workspace/config.yaml.\n\n{destinations.adapt_prompt(_runner_text('TASK_INSTRUCTION'), destination)}")
+
+
+# ---------------------------------------------------------------------------
+# Comparing a data model with its ground truth
+# ---------------------------------------------------------------------------
 
 def read_csv_as_text(path: str | Path) -> pd.DataFrame:
     """Read a CSV the way the official grader does: every value kept as text.

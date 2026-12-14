@@ -22,7 +22,7 @@ says it matches the ground truth (see official.py). Nothing in between: a
 model with one wrong value or one missing row is wrong.
 
 Data models count only when every source table is loaded, as in the
-benchmark's own numbers. `combine` turns the two results into one number.
+benchmark's own numbers. `combine` turns the results into one number.
 
 What this file cannot see
 -------------------------
@@ -81,8 +81,15 @@ class DataModel:
     name: str
     sort_keys: tuple[str, ...]        # columns that identify one row
     gold: pd.DataFrame                # ground truth, read with official.read_csv_as_text
-    candidate: pd.DataFrame | None    # the rollout's table; None if it does not exist
+    candidate: pd.DataFrame | None    # the rollout's table; None if it does not exist or cannot be queried
     unreadable: str | None = None     # set when the table could not be fetched (warehouse unreachable, ...)
+    problem: str | None = None        # set when the grader's query failed because of the table itself
+
+
+class CandidateProblem(Exception):
+    """The grader's own query failed on a rollout's table because of how the
+    table was built, for example without its key column. That is the rollout's
+    doing, so the model counts as wrong; the official grader does the same."""
 
 
 # ---------------------------------------------------------------------------
@@ -217,7 +224,7 @@ def check_model(model: DataModel) -> ModelResult:
     if model.unreadable:
         return ModelResult(model.name, False, (), (), (), "could not be read: " + model.unreadable)
     if model.candidate is None:
-        return ModelResult(model.name, False, (), (), tuple(model.gold.columns), "table not found")
+        return ModelResult(model.name, False, (), (), tuple(model.gold.columns), model.problem or "table not found")
     # Load the comparison code first, outside the `try` below: a missing or
     # changed checkout must stop the grading, not mark every model wrong.
     official.comparator()
