@@ -126,7 +126,7 @@ of a training run spent its time.
 | One model rollout of `address` (9 tables from all five kinds of source, 1 data model) | `Qwen4-35B-A3B` scored 0.5: every table loaded through Airbyte, the data model wrong (58 turns, 14 minutes, under $0.30) |
 | Four rollouts at once, set up and removed side by side | four scripted correct solutions of `human_resources`: set up in 12 s together (32 to 36 s when started one after another), all four 1.0, removed in about 5 s (16 to 17 s before), nothing left behind. Four rollouts of `address`, each publishing the API connector into its own workspace at the same time: set up, graded and removed, nothing left behind |
 | Baseline of four more tasks, 4 rollouts each, no training (`scripts/evaluate.py`, `Qwen4-35B-A3B`) | `trains` 1.0, 1.0, 1.0, 1.0; `instagram_business` 1.0, 1.0, 1.0, 1.0; `amplitude` 0.67 four times (the same 2 of 54 columns wrong each time); `youtube_analytics` 0.83, 0.67, 0.67, 0.5. All 16 graded, every table loaded through Airbyte, nothing left behind |
-| Twelve training steps on `youtube_analytics`, 4 rollouts each (`Qwen4-35B-A3B`, `ppo`, learning rate 1e-5, 16 CPUs), with 8 rollouts before and 8 after | 48 rollouts started, 45 graded (2 dropped by the 30-minute limit, 1 ended by the cookbook's loop without grading). Mean reward 0.69 over steps 0 to 5 and 0.67 over steps 6 to 11. Before, from the base weights: 0.69. After, from the trained weights: 0.71. **No learning is visible**, and 8 rollouts against 8 could only show a gap of about 0.1 or more. Every update moved the model (about 0.01 nats per token), 10 of the 12 groups had rewards that differed, set-up took 9 to 11 s a step, nothing was left behind. 3 h 40 min, about $4.60 of Tinker |
+| Twelve training steps on `youtube_analytics`, 4 rollouts each (`Qwen4-35B-A3B`, `ppo`, learning rate 1e-5, 16 CPUs), with 8 rollouts before (the baseline's four plus the first step's four, all from the base weights) and 8 after | 48 rollouts started, 45 graded (2 dropped by the 30-minute limit, 1 ended by the cookbook's loop without grading). Mean reward 0.69 over steps 0 to 5 and 0.67 over steps 6 to 11. Before, from the base weights: 0.69. After, from the trained weights: 0.71. **No learning is visible**, and 8 rollouts against 8 could only show a gap of about 0.1 or more. 10 of the 12 groups had rewards that differed, set-up took 9 to 11 s a step, nothing was left behind. 3 h 40 min, about $4.60 of Tinker |
 | Two training steps, 4 rollouts of `human_resources` each (`Qwen4-35B-A3B`, `ppo`, 16 CPUs) | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 rollouts graded; both steps applied; about 10 minutes a step; $0.70 of Tinker; no source refused by the gateway; nothing left behind |
 
 Which state of the code each row ran on: the side-by-side check, the baseline
@@ -149,6 +149,11 @@ learning, on the one task of the baseline whose rollouts ended differently:
   right in 13 of 57.
 - **48 rollouts is very little.** The cookbook's simplest example trains on
   about 2,000 a step.
+- **The learning rate was not tuned.** 1e-5 is what the cookbook's agent recipe
+  uses; its helper suggests about 5e-4 for this model in supervised training.
+  The weights changed by about the same small amount at every step (0.01 nats
+  per token), including the two steps whose rewards were all equal, so that
+  figure is the optimizer's step size and says nothing about the reward.
 - **What it does show:** twelve steps in a row of four rollouts each, graded
   and cleaned up on the real stack, with saved weights that a separate run
   sampled from afterwards.
@@ -158,10 +163,19 @@ twelfth save reached Tinker's free checkpoint storage limit. The weights were
 saved and the optimizer steps were all applied; the last step's line is
 missing from the cookbook's metrics. Use a larger `--save-every`.
 
-Two things the model did that cost time: in one rollout it scanned every port
-of the Docker host from inside its container, which ran into the ten-minute
-command limit and held its group up for that long (the scan found nothing);
-and two rollouts ran past the 30-minute limit and were dropped.
+**One slow rollout holds up its whole step, and that cost about 40% of this
+run.** Seven steps took 8 to 12 minutes; five took 25 to 31, each waiting for a
+single rollout. One of those scanned every port of the Docker host from inside
+its container until the ten-minute command limit stopped it (it found
+nothing); one had every sync fail and kept retrying; two ran to the 30-minute
+limit and were dropped. With `--rollout-time-limit 900` those five steps would
+have ended at 15 minutes, at the price of three more rollouts dropped.
+
+**A rollout cannot see why a sync failed.** The gateway passes on a job's
+status and refuses Airbyte's job logs, so the rollout whose syncs all failed
+saw only "failed" five times. (Its three siblings synced at the same time, so
+the fault was in its own configuration; Airbyte's reason is not in the saved
+records either.)
 
 The attacks can be run again. From the laptop, 16 cases against a rollout's
 Airbyte gateway, from inside its container (the last line printed says how many
@@ -287,5 +301,8 @@ took 14 minutes on 4 CPUs.
   rule and has never fired. It cannot see a source that was deleted afterwards.
 - A rollout that deletes its own Airbyte pipeline before it ends loses the
   credit for loading: Airbyte no longer says where a deleted source read from.
+- A rollout sees whether a sync succeeded but not why it failed: the gateway
+  refuses Airbyte's job logs and schema-discovery requests. The benchmark's
+  own agent, holding Airbyte's admin login, can read them.
 - A reply without a tool call ends a rollout. A weak model that answers with a
   plan and no command scores zero for that reason alone.

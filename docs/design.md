@@ -161,6 +161,13 @@ The probes can be run again: `scripts/probes/source_probe/` (inside a rollout,
 through `scripts/scripted_rollout.py`), `scripts/vm/cluster_reach.sh` (what
 Airbyte's cluster can reach) and `scripts/snowflake/probe_cross_rollout_access.py`.
 
+A cost of the gateway: a rollout sees whether a sync succeeded but not why it
+failed. The gateway passes on a job's status and refuses Airbyte's job logs
+and schema-discovery requests, which the benchmark's own agent can read with
+the admin login. One training rollout had every sync fail and saw only
+"failed" five times. Letting a rollout read the logs of its own jobs would
+give that feedback back; it has not been built.
+
 Not closed:
 
 - **Airbyte's own network is limited by name only.** A program inside the
@@ -225,14 +232,20 @@ Measured on two training steps of four `human_resources` rollouts each
   tokens at this rate, so more rollouts per hour is bought most cheaply with a
   larger VM. With several groups per step the cookbook's asynchronous mode
   would also stop one slow rollout holding up the step. Not tried.
-- **One stuck command holds up its whole group.** In the twelve-step run one
-  rollout scanned every port of the Docker host from inside its container; the
-  command sat until the ten-minute limit, and the step took 25 minutes where
-  its neighbours took 10. Two other steps waited the full 30 minutes for a
-  rollout that was then dropped. The longest command a correct solution needs
-  is the wait for the syncs, about two minutes on these tasks, so the command
-  limit could be much shorter than ten minutes. Not changed: larger tasks have
-  longer syncs, and the right limit depends on the task.
+- **One slow rollout holds up its whole step, and in the twelve-step run that
+  cost about 40% of the time.** Seven steps took 8 to 12 minutes; five took 25
+  to 31, each waiting for a single rollout: one scanned every port of the
+  Docker host from inside its container until the ten-minute command limit
+  stopped it, one had every sync fail and kept retrying, two ran to the
+  30-minute rollout limit and were dropped. This is the largest latency cost
+  measured that the environment controls. Both limits exist as settings; this
+  run suggests 15 minutes for a rollout of a task this size (the slowest
+  rollout of a normal step finished in 12), which would have dropped three
+  more rollouts and saved about an hour. The longest command a correct
+  solution needs is the wait for the syncs, about two minutes here, so the
+  command limit could also be far below ten minutes. Neither default was
+  changed: larger tasks have longer syncs, and the right limits depend on the
+  task.
 - **A rollout that outlives its time limit is dropped**, not scored, and each
   rollout's sync durations and the environment's own set-up and grading times
   are logged with its grade, so an overloaded run can be recognised.
@@ -253,14 +266,19 @@ Measured on two training steps of four `human_resources` rollouts each
 | One model rollout, `address` (9 tables from all five kinds of source, 1 model) | `Qwen4-35B-A3B`: 0.5, every table loaded through Airbyte, the data model wrong |
 | Four rollouts at once, set up and removed side by side | four scripted correct solutions: 1.0 each, set up in 12 s, nothing left behind; four rollouts of a task that needs the API connector published per workspace: the same |
 | Baseline of four more tasks, 4 rollouts each, no training | `trains` and `instagram_business`: 1.0 every time. `amplitude`: 0.67 every time, the same 2 of 54 columns wrong. `youtube_analytics`: 0.83, 0.67, 0.67, 0.5 |
-| Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. Each update moved the model by about 0.01 nats per token; 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
+| Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
 
 **Does the model learn?** Not visibly, in what could be afforded. Twelve steps
 of four rollouts on the one baseline task with differing outcomes left the
 reward where it was (0.69 before, 0.71 after, eight rollouts each, which can
-only separate a gap of about 0.1). Two things limit what such a run can show.
+only separate a gap of about 0.1; "before" is the baseline's four rollouts
+plus the first step's four, all from the base weights). Three things limit
+what such a run can show. The learning rate, 1e-5 from the cookbook's agent
+recipe, was not tuned: the weights changed by the same small amount at every
+step, including two steps whose rewards were all equal, so that figure is the
+optimizer's step size and not a sign that the reward steered anything.
 The reward had little room: one of the task's three data models was right in
 none of 57 graded rollouts, which caps the task at 0.83, another was right in
 53, and nearly all the difference between rollouts came from the third (right
