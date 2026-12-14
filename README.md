@@ -84,7 +84,9 @@ centres the rewards within the group and takes one optimizer step on Tinker.
 A group of four needs a 16-CPU VM (see "Capacity").
 
 For a run of many steps, `--save-every 5 --keep-checkpoint` saves the weights
-on the way (a run that dies goes on from there with `--log-path <its folder>`),
+on the way (a run that dies goes on from there with `--log-path <its folder>`;
+do not save every step, Tinker's free checkpoint storage ran out at the
+twelfth save),
 `--compute-post-kl` logs how far each update moved the model,
 `--stop-after-equal-groups 4` stops a run whose groups keep coming out with
 equal rewards, and `--time-limit` has to be raised above its two hours.
@@ -124,20 +126,42 @@ of a training run spent its time.
 | One model rollout of `address` (9 tables from all five kinds of source, 1 data model) | `Qwen4-35B-A3B` scored 0.5: every table loaded through Airbyte, the data model wrong (58 turns, 14 minutes, under $0.30) |
 | Four rollouts at once, set up and removed side by side | four scripted correct solutions of `human_resources`: set up in 12 s together (32 to 36 s when started one after another), all four 1.0, removed in about 5 s (16 to 17 s before), nothing left behind. Four rollouts of `address`, each publishing the API connector into its own workspace at the same time: set up, graded and removed, nothing left behind |
 | Baseline of four more tasks, 4 rollouts each, no training (`scripts/evaluate.py`, `Qwen4-35B-A3B`) | `trains` 1.0, 1.0, 1.0, 1.0; `instagram_business` 1.0, 1.0, 1.0, 1.0; `amplitude` 0.67 four times (the same 2 of 54 columns wrong each time); `youtube_analytics` 0.83, 0.67, 0.67, 0.5. All 16 graded, every table loaded through Airbyte, nothing left behind |
+| Twelve training steps on `youtube_analytics`, 4 rollouts each (`Qwen4-35B-A3B`, `ppo`, learning rate 1e-5, 16 CPUs), with 8 rollouts before and 8 after | 48 rollouts started, 45 graded (2 dropped by the 30-minute limit, 1 ended by the cookbook's loop without grading). Mean reward 0.69 over steps 0 to 5 and 0.67 over steps 6 to 11. Before, from the base weights: 0.69. After, from the trained weights: 0.71. **No learning is visible**, and 8 rollouts against 8 could only show a gap of about 0.1 or more. Every update moved the model (about 0.01 nats per token), 11 of the 12 groups had rewards that differed, set-up took 9 to 11 s a step, nothing was left behind. 3 h 40 min, about $4.60 of Tinker |
 | Two training steps, 4 rollouts of `human_resources` each (`Qwen4-35B-A3B`, `ppo`, 16 CPUs) | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 rollouts graded; both steps applied; about 10 minutes a step; $0.70 of Tinker; no source refused by the gateway; nothing left behind |
 
-Which state of the code each row ran on: the side-by-side check and the
-baseline ran on the code as it is. The two training steps, the single scripted
+Which state of the code each row ran on: the side-by-side check, the baseline
+and the twelve training steps ran on the code as it is. The two training steps, the single scripted
 rollouts and the attacks were run before a group's rollouts were changed to be
 set up and removed side by side instead of one after another. The two single
 model rollouts were run before the gateway learned to refuse sources the task
 does not declare. An earlier training run, before the gateway existed, gave
 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.
 
-Two steps show that the loop runs on real rewards, not that the model learns.
-In the first step all four rewards were equal, so that update carried no
-signal; the second step's group was mixed. The one 0.75 was a data model with
-a column missing.
+Neither training run shows the model learning. The two-step run shows the
+loop running on real rewards (in its first step all four rewards were equal,
+so that update carried no signal). The twelve-step run was the attempt to see
+learning, on the one task of the baseline whose rollouts ended differently:
+
+- **The reward had little room to move.** One of the task's three data models
+  (`youtube__video_report`) was right in none of 57 graded rollouts, before,
+  during or after training, which caps the task at 0.83. A second was right in
+  50 of 57. Almost all the difference between rollouts came from the third,
+  right in 13 of 57.
+- **48 rollouts is very little.** The cookbook's simplest example trains on
+  about 2,000 a step.
+- **What it does show:** twelve steps in a row of four rollouts each, graded
+  and cleaned up on the real stack, with saved weights that a separate run
+  sampled from afterwards.
+
+The run ended with an error after its last step: with `--save-every 1` the
+twelfth save reached Tinker's free checkpoint storage limit. The weights were
+saved and the optimizer steps were all applied; the last step's line is
+missing from the cookbook's metrics. Use a larger `--save-every`.
+
+Two things the model did that cost time: in one rollout it scanned every port
+of the Docker host from inside its container, which ran into the ten-minute
+command limit and held its group up for that long (the scan found nothing);
+and two rollouts ran past the 30-minute limit and were dropped.
 
 The attacks can be run again. From the laptop, 16 cases against a rollout's
 Airbyte gateway, from inside its container (the last line printed says how many
