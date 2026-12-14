@@ -40,7 +40,8 @@ from tinker_cookbook.rl.types import Env, EnvGroupBuilder
 from tinker_cookbook.tool_use import ToolResult, build_agent_tool_env, simple_tool_result, tool
 
 from elt_env import official
-from elt_env.airbyte import AirbyteOnHost, declared_sources, sync_seconds, syncs_from_evidence, without_secrets
+from elt_env.airbyte import (AirbyteOnHost, allowed_sources, declared_sources, sync_seconds, syncs_from_evidence,
+                             without_secrets)
 from elt_env.destination import Destination, RolloutLogin
 from elt_env.reward import CandidateProblem, DataModel, Grade, grade
 from elt_env.sandbox import DockerHost, DockerSandbox, shorten
@@ -197,24 +198,30 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         rollout.login = await asyncio.to_thread(self.destination.create_rollout_space, rollout.database, self.task)
         self.secrets.append(rollout.login.password)
         rollout.airbyte_workspace = await self.airbyte.create_workspace(rollout.rollout_id)
+        task_config = official.task_config(self.task, self.destination.name)
+        airbyte_values = {"workspace_id": rollout.airbyte_workspace}
+        if "custom_api" in task_config:     # tables behind the benchmark's REST API need its connector
+            rollout.api_connector = await self.airbyte.publish_api_connector(rollout.airbyte_workspace)
+            airbyte_values["custom_api_definition_id"] = rollout.api_connector
 
         # The script copies the task's files into a fresh folder, writes this
         # rollout's values into its config.yaml (the warehouse says which: its
         # database and login; plus the rollout's Airbyte workspace), and starts
         # the container with only that folder mounted. The values go over
         # standard input: command-line arguments show up in process lists.
+        # `allowed_sources` is for the rollout's Airbyte gateway: the only
+        # sources it will let the rollout have are the ones the task declares.
         request = {
             "destination": self.destination.name,
             "config": {**self.destination.agent_config(rollout.database, self.task, rollout.login),
-                       "Airbyte": {"config": {"workspace_id": rollout.airbyte_workspace}}},
+                       "Airbyte": {"config": airbyte_values}},
+            "allowed_sources": allowed_sources(declared_sources(task_config, rollout.api_connector)),
         }
         started = await self.host.run(
             ["bash", f"{self.host_scripts}/start_agent_container.sh", rollout.rollout_id, self.task],
             stdin=json.dumps(request).encode(), timeout=300)
         if started.exit_code != 0:
             raise RuntimeError(f"could not start the container for {rollout.rollout_id}: {started.stderr[-500:]}")
-        with contextlib.suppress(ValueError, IndexError):   # the script's last line describes the set-up
-            rollout.api_connector = json.loads(started.stdout.strip().splitlines()[-1]).get("api_connector", "")
         rollout.sandbox = DockerSandbox(self.host, container=f"agent-{rollout.rollout_id}", workdir=WORKDIR)
         return rollout
 
@@ -279,6 +286,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         self.extra_metrics[rollout.rollout_id] = {
             "airbyte_syncs": float(len(durations)),
             "airbyte_sync_seconds_max": max(durations, default=0.0),
+            # How often the gateway refused to keep a source the task does not declare. Logged, not rewarded.
+            "airbyte_sources_refused": float(await self._sources_refused(rollout)),
         }
         if self.records_dir:
             folder = self.records_dir / rollout.rollout_id
@@ -297,6 +306,16 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         if result.exit_code != 0:
             raise GradingFailed(f"could not fingerprint the sources of {self.task}: {result.stderr.strip()[-200:]}")
         return result.stdout.strip()
+
+    async def _sources_refused(self, rollout: Rollout) -> int:
+        """How many times the rollout's Airbyte gateway refused a source (scripts/vm/airbyte_gateway.py).
+        The guard writes its record every few seconds, so a refusal in the last moments can be missing."""
+        if not self.restricted_network:
+            return 0
+        record = await self.host.run(["cat", f"rollouts/{rollout.rollout_id}/guard/airbyte_requests.json"], timeout=60)
+        with contextlib.suppress(ValueError, AttributeError):
+            return sum(event.get("reason") == "source not declared" for event in json.loads(record.stdout)["requests"])
+        return 0
 
     async def _save_network_record(self, rollout: Rollout) -> None:
         """Keep the guard's records for this rollout: what the container was

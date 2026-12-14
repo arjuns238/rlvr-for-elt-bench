@@ -7,8 +7,9 @@ Most ELT-Bench tasks have tables behind a small REST API. The benchmark reads
 them with a connector of its own (ELT-Bench setup/elt_snowflake.yaml), which
 its setup publishes into Airbyte. A connector published this way belongs to
 one workspace. Here every rollout has a workspace of its own, so the connector
-is published again into each one that needs it, and the rollout's config.yaml
-is given that workspace's definition id (start_agent_container.sh does both).
+is published again into each one that needs it (the environment asks for that
+when it sets a rollout up), and the rollout's config.yaml is given that
+workspace's definition id.
 
 The publishing itself is the benchmark's own code, unchanged: `provision` in
 ELT-Bench setup/setup_airbyte.py, called with the workspace to publish into.

@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import pandas as pd
 
+from elt_env import official
+from elt_env.airbyte import declared_sources
 from elt_env.destination import RolloutLogin
 from elt_env.reward import IDENTICAL, MISSING, UNCHECKED, SourceTable
 from elt_env.sandbox import HostResult
@@ -186,23 +188,37 @@ class StandInAirbyte:
     async def delete_workspace(self, workspace_id):
         self.workspaces.discard(workspace_id)
 
+    async def publish_api_connector(self, workspace_id):
+        return f"api-connector-of-{workspace_id}"
+
     async def evidence(self, workspace_id):
         database = self.database_of_workspace[workspace_id]
         synced = SOURCE_TABLE_ROWS if self.destination is None or self.destination.stack is None \
             else self.destination.stack.synced.get(database, [])
-        sources = {"employee": {"host": "elt-postgres", "database": "human_resources"},
-                   "position": {"bucket": "human-resources-bucket", "endpoint": "http://elt-localstack:4566"},
-                   "location": {"url": "https://drive.google.com/uc?export=download&id=17wON2HjWGNaHvh9zw3edOHOAoqgvyq40"}}
+        # Each table's source is exactly the one the task declares for it.
+        declared = declared_sources(official.task_config(TASK, "snowflake"))
         return {
             "connections": [{"connectionId": f"c-{t}", "sourceId": f"s-{t}", "destinationId": "d"}
                             for t in SOURCE_TABLE_ROWS],
-            "sources": [{"sourceId": f"s-{t}", "configuration": sources[t]} for t in SOURCE_TABLE_ROWS],
+            "sources": [{"sourceId": f"s-{t}", **source_like(declared[t])} for t in SOURCE_TABLE_ROWS],
             "destinations": [{"destinationId": "d", "configuration": {"database": database}}],
             "job_details": [{"job": {"configType": "sync", "configId": f"c-{t}", "status": "succeeded"},
                              "attempts": [{"attempt": {"streamStats": [
                                  {"streamName": t, "stats": {"recordsCommitted": SOURCE_TABLE_ROWS[t]}}]}}]}
                             for t in synced if t in SOURCE_TABLE_ROWS],
         }
+
+
+def source_like(rule: dict) -> dict:
+    """An Airbyte source, in the shape Airbyte describes one, that satisfies a rule of `declared_sources`."""
+    configuration: dict = {}
+    for path, value in rule["settings"].items():
+        *sections, name = path.split(".")
+        inner = configuration
+        for section in sections:
+            inner = inner.setdefault(section, {})
+        inner[name] = value
+    return {"definitionId": rule["connector"], "configuration": configuration}
 
 
 def write_stand_in_ground_truth(folder) -> None:

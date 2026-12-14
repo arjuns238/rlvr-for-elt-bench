@@ -211,8 +211,12 @@ def outside_data(syncs: Sequence[AirbyteSync]) -> tuple[str, ...]:
     a mistake a model can make honestly. Neither is a sync whose source has
     since been deleted, because Airbyte no longer says where that source read
     from. So a rollout that fetched from elsewhere and then deleted that
-    source is not caught here; what stops it is that Airbyte cannot look up
-    outside names in the first place (scripts/vm/airbyte_dns.sh).
+    source is not caught here.
+
+    This rule is a backstop. What stops the fetch is the environment: a
+    rollout's Airbyte gateway keeps only sources the task declares
+    (scripts/vm/airbyte_gateway.py), so a source that reads from elsewhere
+    should never exist, and this rule should never fire.
 
     This is the one rule here that the official grader has no counterpart for
     besides the Airbyte check in `check_table`. Removing it is one argument:

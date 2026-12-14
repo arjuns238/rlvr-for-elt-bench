@@ -26,12 +26,19 @@ def declared() -> dict[str, tuple[str, ...]]:
     """What the human_resources task declares, read from the ELT-Bench checkout."""
     return declared_sources(official.task_config("human_resources", "snowflake"))
 
-POSTGRES = {"sourceId": "s-postgres", "sourceType": "postgres", "configuration": {
-    "host": "elt-postgres", "port": 5432, "database": "human_resources", "username": "postgres", "password": "**********"}}
-S3 = {"sourceId": "s-s3", "sourceType": "s3", "configuration": {
+# Airbyte's ids for its Postgres, S3 and file connectors, as the task's config.yaml lists them.
+POSTGRES_CONNECTOR = "decd338e-5647-4c0b-adf4-da0e75f5a750"
+S3_CONNECTOR = "69589781-7828-43c5-9f63-8925b1c1ccc2"
+FILE_CONNECTOR = "778daa7c-feaf-4db6-96f3-70fd645acc77"
+DRIVE_FILE = "https://drive.google.com/uc?export=download&id=17wON2HjWGNaHvh9zw3edOHOAoqgvyq40"
+
+POSTGRES = {"sourceId": "s-postgres", "sourceType": "postgres", "definitionId": POSTGRES_CONNECTOR, "configuration": {
+    "host": "elt-postgres", "port": 5432, "database": "human_resources", "username": "postgres", "password": "**********",
+    "tunnel_method": {"tunnel_method": "NO_TUNNEL"}}}
+S3 = {"sourceId": "s-s3", "sourceType": "s3", "definitionId": S3_CONNECTOR, "configuration": {
     "bucket": "human-resources-bucket", "endpoint": "http://elt-localstack:4566", "aws_secret_access_key": "**********"}}
-FILE = {"sourceId": "s-file", "sourceType": "file", "configuration": {
-    "url": "https://drive.google.com/uc?export=download&id=17wON2HjWGNaHvh9zw3edOHOAoqgvyq40", "format": "csv"}}
+FILE = {"sourceId": "s-file", "sourceType": "file", "definitionId": FILE_CONNECTOR, "configuration": {
+    "url": DRIVE_FILE, "format": "csv", "provider": {"storage": "HTTPS", "user_agent": False}, "dataset_name": "location"}}
 SNOWFLAKE = {"destinationId": "d-snowflake", "destinationType": "snowflake", "configuration": {
     "host": "account.snowflakecomputing.com", "database": DATABASE, "schema": "human_resources",
     "credentials": {"password": "**********"}}}
@@ -75,9 +82,13 @@ def by_table(syncs: list[AirbyteSync]) -> dict[str, AirbyteSync]:
 
 def test_each_table_is_tied_to_the_source_the_task_lists_it_under(declared):
     assert declared == {
-        "employee": ("elt-postgres", "human_resources"),
-        "position": ("human-resources-bucket", "http://elt-localstack:4566"),
-        "location": ("https://drive.google.com/uc?export=download&id=17wON2HjWGNaHvh9zw3edOHOAoqgvyq40",),
+        "employee": {"kind": "postgres", "connector": POSTGRES_CONNECTOR,
+                     "settings": {"host": "elt-postgres", "port": "5432", "database": "human_resources"},
+                     "if_set": {"tunnel_method.tunnel_method": "NO_TUNNEL"}},
+        "position": {"kind": "s3", "connector": S3_CONNECTOR,
+                     "settings": {"bucket": "human-resources-bucket", "endpoint": "http://elt-localstack:4566"}},
+        "location": {"kind": "file", "connector": FILE_CONNECTOR,
+                     "settings": {"url": DRIVE_FILE, "provider.storage": "HTTPS"}},
     }
 
 
@@ -116,8 +127,12 @@ def test_writing_into_another_database_is_noticed(declared):
 @pytest.mark.parametrize("change", [
     lambda source: source["configuration"].update(host="some-other-host"),
     lambda source: source["configuration"].update(database="another_database"),
+    lambda source: source["configuration"].update(port=5433),
+    lambda source: source["configuration"].update(tunnel_method={"tunnel_method": "SSH_KEY_AUTH", "tunnel_host": "203.0.113.7"}),
+    lambda source: source.update(definitionId=FILE_CONNECTOR),
     lambda source: source.update(configuration=None),
-], ids=["another host", "another database", "the source was deleted"])
+], ids=["another host", "another database", "another port", "through an SSH tunnel", "another connector",
+        "the source was deleted"])
 def test_reading_from_anywhere_but_the_declared_source_is_noticed(change, declared):
     answer = evidence()
     change(answer["sources"][0])
@@ -132,6 +147,28 @@ def test_a_table_fetched_from_an_outside_address_is_noticed(declared):
     answer["sources"][2]["configuration"]["url"] = "https://example.com/answers/location.csv"
     location = by_table(syncs_from_evidence(answer, into(DATABASE), declared))["location"]
     assert not location.from_declared_source and location.from_outside_the_task
+
+
+@pytest.mark.parametrize("settings", [
+    {"url": "http://203.0.113.7/answers/location.csv"},
+    {"url": "http://203.0.113.7/answers/location.csv?x=" + DRIVE_FILE},
+    {"url": "http://203.0.113.7/answers/location.csv", "dataset_name": DRIVE_FILE},
+    {"provider": {"storage": "SSH", "host": "203.0.113.7"}},
+], ids=["a numeric address", "the declared address inside a longer one", "the declared address in another field",
+        "the declared address over another kind of storage"])
+def test_the_declared_address_has_to_be_the_address_itself(settings, declared):
+    """Fields are compared one by one. It is not enough for the declared address to appear somewhere."""
+    answer = evidence()
+    answer["sources"][2]["configuration"].update(settings)
+    location = by_table(syncs_from_evidence(answer, into(DATABASE), declared))["location"]
+    assert not location.from_declared_source and location.from_outside_the_task
+
+
+def test_a_postgres_source_without_a_tunnel_setting_is_still_the_declared_one(declared):
+    """Seen in real records: Airbyte returns no tunnel setting at all when none was given."""
+    answer = evidence()
+    answer["sources"][0]["configuration"]["tunnel_method"] = None
+    assert by_table(syncs_from_evidence(answer, into(DATABASE), declared))["employee"].from_declared_source
 
 
 def test_a_table_the_task_does_not_ask_for_never_counts_as_declared(declared):
@@ -233,8 +270,11 @@ def test_a_task_with_an_unknown_kind_of_source_is_named():
 def test_tables_behind_the_api_must_come_from_the_rollouts_own_api_connector():
     config = official.task_config("address", "snowflake")
     declared_for_address = declared_sources(config, api_connector="connector-of-this-rollout")
-    assert declared_for_address["alias"] == ("connector-of-this-rollout",)
-    assert declared_for_address["congress"] == ("elt-mongodb:27017", "address")
+    assert declared_for_address["alias"] == {"kind": "custom_api", "connector": "connector-of-this-rollout", "settings": {}}
+    assert declared_for_address["congress"] == {
+        "kind": "mongodb", "connector": "b2e713cd-cc36-4c0a-b5bd-b47cb8a0561e",
+        "settings": {"database_config.connection_string": "mongodb://elt-mongodb:27017/?directConnection=true",
+                     "database_config.database": "address"}}
     assert "alias" not in declared_sources(config)        # without a connector id nothing can match
 
 

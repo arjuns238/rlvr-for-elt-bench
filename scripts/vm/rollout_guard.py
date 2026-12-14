@@ -44,6 +44,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -89,8 +90,14 @@ def main() -> None:
         # 1. The Airbyte gateway: replace Airbyte's address and admin login in the rollout's config.
         config = yaml.safe_load(config_path.read_text())
         airbyte = config["Airbyte"]["config"]
+        # The sources this rollout may have in Airbyte. The environment sent the list and
+        # start_agent_container.sh saved it here, outside the workspace, before the container
+        # existed. It is read once. Without it the gateway keeps no source at all.
+        allowed_file = guard_dir / "allowed_sources.json"
+        allowed_sources = json.loads(allowed_file.read_text()) if allowed_file.is_file() else []
         gateway = AirbyteGateway(AIRBYTE_ON_THIS_MACHINE, airbyte["username"], airbyte["password"],
-                                 airbyte["workspace_id"], bind_host=bridge_address())
+                                 airbyte["workspace_id"], bind_host=bridge_address(),
+                                 allowed_sources=allowed_sources)
         gateway.start()
         airbyte["server_url"] = f"http://{gateway.host}:{gateway.port}/api/public/v1/"
         airbyte["username"], airbyte["password"] = gateway.user, gateway.token
@@ -104,11 +111,13 @@ def main() -> None:
     except Exception as error:      # the benchmark's errors are written not to include credentials
         fail(f"could not set up the gateway, the allowed list or the proxy: {type(error).__name__}: {error}")
 
-    stopping = False
+    # Set when remove_rollout.sh asks this process to stop. An event, not a flag checked
+    # between sleeps: the removal script deletes the rollout's folder once this process is
+    # gone, and a late last write here would put the folder back.
+    stopping = threading.Event()
 
     def stop(*_):
-        nonlocal stopping
-        stopping = True
+        stopping.set()
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
@@ -124,7 +133,7 @@ def main() -> None:
 
         # Wait for start_agent_container.sh to start the container, then lock it down.
         deadline = time.monotonic() + 180
-        while not stopping:
+        while not stopping.is_set():
             running = subprocess.run(["docker", "inspect", "-f", "{{.State.Running}}", container],
                                      capture_output=True, text=True).stdout.strip()
             if running == "true":
@@ -132,15 +141,14 @@ def main() -> None:
             if time.monotonic() > deadline:
                 fail("the container did not appear within 180 s")
             time.sleep(0.5)
-        if not stopping:
+        if not stopping.is_set():
             try:
                 guard.install(container)
             except Exception as error:
                 fail(f"could not install the rules in the container: {type(error).__name__}: {error}")
             (guard_dir / "enforced").write_text("ok\n")
 
-        while not stopping:
-            time.sleep(5)
+        while not stopping.wait(5):         # every 5 s, and at once when asked to stop
             save_records()
     finally:
         save_records()
