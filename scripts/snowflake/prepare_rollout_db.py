@@ -1,58 +1,32 @@
-"""Create (or drop) the Snowflake database one rollout works in.
+"""Create (or drop, or copy) the Snowflake database one rollout works in, by hand.
 
-Run as the service login ELT_HARNESS. This does what the benchmark's own runner
-does before each task (`_prepare_snowflake` in agents/common/warehouse.py), with
-one database per rollout:
+The environment does this itself for every rollout; this script is for doing
+it from the command line. The SQL lives in elt_env/snowflake.py:
 
-  create   a fresh database and, inside it, an empty schema named after the task;
-           the agent's role may use the database and create schemas in it
-           (Airbyte needs that for its AIRBYTE_INTERNAL schema) and owns the
-           task schema
-  drop     remove the database and everything in it
+  create   a fresh database with an empty schema named after the task, and a
+           user and role of its own that can reach only that database
+  drop     remove the database, everything in it, and its user and role
   clone    copy an existing database under a new name (Snowflake copies no data
            for this, so it is quick); used to keep a clean load aside, and what a
            transform-only start would use
 
-The agent's role gets no rights on any other database.
+Runs as the service login ELT_HARNESS, from snowflake_credential.json.
 
 Usage:
-    uv run --with snowflake-connector-python python scripts/snowflake/prepare_rollout_db.py create --database ELT_DRYRUN --task human_resources
-    uv run --with snowflake-connector-python python scripts/snowflake/prepare_rollout_db.py drop   --database ELT_DRYRUN
-    uv run --with snowflake-connector-python python scripts/snowflake/prepare_rollout_db.py clone  --database ELT_DRYRUN_CLEAN --source ELT_DRYRUN
+    uv run --extra snowflake python scripts/snowflake/prepare_rollout_db.py create --database ELT_DRYRUN --task human_resources
+    uv run --extra snowflake python scripts/snowflake/prepare_rollout_db.py drop   --database ELT_DRYRUN
+    uv run --extra snowflake python scripts/snowflake/prepare_rollout_db.py clone  --database ELT_DRYRUN_CLEAN --source ELT_DRYRUN
 """
 
 from __future__ import annotations
 
 import argparse
-import json
-import re
 import time
 from pathlib import Path
 
-import snowflake.connector
+from elt_env.snowflake import SnowflakeDestination, identifier
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-CREDENTIALS = json.loads((REPO_ROOT / "snowflake_credential.json").read_text())
-
-
-def identifier(name: str) -> str:
-    """Upper-case and validate a database or schema name.
-
-    Airbyte's Snowflake destination and the benchmark's evaluator use unquoted
-    names, which Snowflake stores in upper case, so the same is done here.
-    """
-    name = name.upper()
-    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
-        raise SystemExit(f"not a plain identifier: {name!r}")
-    return name
-
-
-def connect():
-    harness = CREDENTIALS["harness"]
-    return snowflake.connector.connect(
-        account=CREDENTIALS["account"], user=harness["user"], role=harness["role"],
-        warehouse=CREDENTIALS["warehouse"],
-        private_key_file=str(REPO_ROOT / harness["private_key_file"]))
 
 
 def main() -> None:
@@ -63,29 +37,23 @@ def main() -> None:
     parser.add_argument("--source", help="database to copy (needed for clone)")
     args = parser.parse_args()
 
+    destination = SnowflakeDestination(REPO_ROOT / "snowflake_credential.json")
     database = identifier(args.database)
-    agent_role = CREDENTIALS["agent"]["role"]
     start = time.monotonic()
-    with connect() as connection:
-        cursor = connection.cursor()
-        if args.action == "drop":
-            cursor.execute(f"drop database if exists {database}")
-            print(f"dropped database {database}")
-        elif args.action == "clone":
-            if not args.source:
-                raise SystemExit("--source is required for clone")
-            # The harness role inherits the agent's role, so it can read and copy what the agent built.
-            cursor.execute(f"create or replace database {database} clone {identifier(args.source)}")
-            print(f"cloned {identifier(args.source)} into {database}")
-        else:
-            if not args.task:
-                raise SystemExit("--task is required for create")
-            schema = identifier(args.task)
-            cursor.execute(f"create or replace database {database}")
-            cursor.execute(f"create schema {database}.{schema}")
-            cursor.execute(f"grant usage, create schema on database {database} to role {agent_role}")
-            cursor.execute(f"grant ownership on schema {database}.{schema} to role {agent_role}")
-            print(f"created database {database} with empty schema {schema}, usable by {agent_role}")
+    if args.action == "drop":
+        destination.drop_rollout_space(database)
+        print(f"dropped database {database}")
+    elif args.action == "clone":
+        if not args.source:
+            parser.error("--source is required for clone")
+        destination.clone_rollout_space(database, args.source)
+        print(f"cloned {identifier(args.source)} into {database}")
+    else:
+        if not args.task:
+            parser.error("--task is required for create")
+        login = destination.create_rollout_space(database, args.task)
+        print(f"created database {database} with empty schema {identifier(args.task)}, "
+              f"and the login {login.username} / role {login.role} that can reach only it (password not shown)")
     print(f"took {time.monotonic() - start:.1f} s")
 
 

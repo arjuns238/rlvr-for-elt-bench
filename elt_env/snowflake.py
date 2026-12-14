@@ -1,0 +1,253 @@
+"""Snowflake as the warehouse a rollout loads into.
+
+This is the only file that knows about Snowflake. The environment asks a
+destination for the things listed in destination.py, and another warehouse
+would answer the same questions in its own file:
+
+    create_rollout_space   an empty, private place for one rollout to work in
+    drop_rollout_space     remove it
+    agent_config           what to write into the task's config.yaml for that place
+    wrote_into             whether an Airbyte destination points at that place
+    allowed_hosts          the warehouse's own addresses
+    check_source_tables    the benchmark's content check on the loaded tables
+    fetch_data_model       one data model, read the way the benchmark's grader reads it
+
+Logins:
+
+    harness   from the credential file (see scripts/snowflake/snowflake_credential.example.json);
+              signs in with a key; creates and drops databases, users and roles,
+              and reads for grading
+    rollout   made here for each rollout and dropped with it: a user and a role
+              that can reach that rollout's database and no other rollout's
+
+Nothing here is read or connected at import time, so the package can be
+imported and tested without credentials or the Snowflake driver.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import shutil
+import string
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+
+import pandas as pd
+
+from elt_env import official
+from elt_env.destination import RolloutLogin
+from elt_env.reward import DIFFERENT, IDENTICAL, MISSING, UNCHECKED, CandidateProblem, SourceTable
+
+# How the benchmark's content check (eva_stage1_stored.py) words its verdict on a table.
+CONTENT_CHECK_STATUS = {"identical": IDENTICAL, "identical_via_json": IDENTICAL,
+                        "different": DIFFERENT, "missing_in_run": MISSING}
+
+# Snowflake's error number for "object does not exist or not authorized".
+OBJECT_DOES_NOT_EXIST = 2003
+
+
+def _new_password(length: int = 32) -> str:
+    """A random password of letters and digits (so it needs no escaping anywhere),
+    with at least one lower-case letter, one upper-case letter and one digit, as Snowflake asks."""
+    alphabet = string.ascii_letters + string.digits
+    while True:
+        password = "".join(secrets.choice(alphabet) for _ in range(length))
+        if any(c.islower() for c in password) and any(c.isupper() for c in password) and any(c.isdigit() for c in password):
+            return password
+
+
+def identifier(name: str) -> str:
+    """Upper-case and validate a database or schema name.
+
+    Airbyte's Snowflake destination and the benchmark's grader use unquoted
+    names, which Snowflake stores in upper case, so the same is done here.
+    """
+    name = name.upper()
+    if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
+        raise ValueError(f"not a plain identifier: {name!r}")
+    return name
+
+
+@dataclass(frozen=True)
+class SnowflakeDestination:
+    credential_file: Path
+    name: str = "snowflake"
+
+    # ---- logins -----------------------------------------------------------
+
+    def _credentials(self) -> dict:
+        return json.loads(Path(self.credential_file).read_text())
+
+    def _harness_login(self) -> dict:
+        """Arguments for snowflake.connector.connect, for the harness login."""
+        credentials = self._credentials()
+        harness = credentials["harness"]
+        key_file = Path(self.credential_file).resolve().parent / harness["private_key_file"]
+        return {"account": credentials["account"], "user": harness["user"], "role": harness["role"],
+                "warehouse": credentials["warehouse"], "private_key_file": str(key_file)}
+
+    def _benchmark_credential(self, login: RolloutLogin) -> dict:
+        """A rollout's login, in the layout the benchmark's own scripts read."""
+        credentials = self._credentials()
+        return {"account": credentials["account"], "user": login.username, "password": login.password,
+                "role": login.role, "warehouse": credentials["warehouse"]}
+
+    def _connect_as_harness(self):
+        import snowflake.connector
+        return snowflake.connector.connect(**self._harness_login())
+
+    # ---- a rollout's private space ----------------------------------------
+
+    def create_rollout_space(self, database: str, task: str) -> RolloutLogin:
+        """Make an empty database for one rollout, and a login that can reach only it.
+
+        The database gets a schema named after the task, as the benchmark's own
+        runner sets up before each task (`_prepare_snowflake` in
+        agents/common/warehouse.py). The rollout's role may use the database
+        and create schemas in it (Airbyte needs that for its AIRBYTE_INTERNAL
+        schema) and owns the task schema.
+
+        The user and role are named after the database and are granted nothing
+        else, so one rollout cannot read, copy or change another's tables. The
+        role is also granted to the harness role, which is how the harness can
+        read what the rollout builds.
+        """
+        database, schema = identifier(database), identifier(task)
+        user, role = f"{database}_USER", f"{database}_ROLE"
+        credentials = self._credentials()
+        warehouse, harness_role = credentials["warehouse"], credentials["harness"]["role"]
+        password = _new_password()
+        with self._connect_as_harness() as connection:
+            cursor = connection.cursor()
+            cursor.execute(f"create or replace database {database}")
+            cursor.execute(f"create schema {database}.{schema}")
+            cursor.execute(f"create or replace role {role}")
+            cursor.execute(f"grant role {role} to role {harness_role}")
+            cursor.execute(f"create or replace user {user} password = '{password}' "
+                           f"default_role = {role} default_warehouse = {warehouse}")
+            cursor.execute(f"grant role {role} to user {user}")
+            cursor.execute(f"grant usage on warehouse {warehouse} to role {role}")
+            cursor.execute(f"grant usage, create schema on database {database} to role {role}")
+            cursor.execute(f"grant ownership on schema {database}.{schema} to role {role}")
+        return RolloutLogin(username=user, password=password, role=role)
+
+    def drop_rollout_space(self, database: str) -> None:
+        database = identifier(database)
+        with self._connect_as_harness() as connection:
+            cursor = connection.cursor()
+            cursor.execute(f"drop database if exists {database}")
+            cursor.execute(f"drop user if exists {database}_USER")
+            cursor.execute(f"drop role if exists {database}_ROLE")
+
+    def agent_config(self, database: str, task: str, login: RolloutLogin) -> dict:
+        return {"snowflake": {"config": {
+            "database": identifier(database), "schema": task,
+            "username": login.username, "password": login.password, "role": login.role}}}
+
+    def wrote_into(self, airbyte_destination: dict | None, database: str) -> bool:
+        return str((airbyte_destination or {}).get("database", "")).upper() == identifier(database)
+
+    def allowed_hosts(self) -> list[str]:
+        """The addresses Snowflake's SQL clients use for this account, asked from the account itself.
+
+        `SYSTEM$ALLOWLIST()` also lists optional services (apps, the web UI,
+        telemetry). Only the kinds the benchmark's own network policy keeps are
+        returned (ELT-Bench agents/common/network_policy.py): the account's
+        addresses, its stage, and certificate checks.
+        """
+        kept = {"SNOWFLAKE_DEPLOYMENT", "SNOWFLAKE_DEPLOYMENT_REGIONLESS", "STAGE", "OCSP_CACHE",
+                "OCSP_CACHE_REGIONLESS", "OCSP_RESPONDER", "CRL_DISTRIBUTION_POINT"}
+        with self._connect_as_harness() as connection:
+            listed = json.loads(connection.cursor().execute("select system$allowlist()").fetchone()[0])
+        return sorted({entry["host"].lower() for entry in listed if entry.get("type") in kept})
+
+    def rollout_space_exists(self, database: str) -> bool:
+        with self._connect_as_harness() as connection:
+            return bool(connection.cursor().execute(f"show databases like '{identifier(database)}'").fetchall())
+
+    def rollout_spaces(self) -> list[str]:
+        """Every rollout database, user and role that exists right now (to check that nothing was left behind)."""
+        with self._connect_as_harness() as connection:
+            cursor = connection.cursor()
+            databases = [row[1] for row in cursor.execute("show databases like 'ELT_ROLLOUT_%'").fetchall()]
+            users = [row[0] for row in cursor.execute("show users like 'ELT_ROLLOUT_%'").fetchall()]
+            roles = [row[1] for row in cursor.execute("show roles like 'ELT_ROLLOUT_%'").fetchall()]
+        return sorted(set(databases) | set(users) | set(roles))
+
+    def clone_rollout_space(self, database: str, source: str) -> None:
+        """Copy an existing database under a new name. Snowflake copies no data for this."""
+        with self._connect_as_harness() as connection:
+            connection.cursor().execute(
+                f"create or replace database {identifier(database)} clone {identifier(source)}")
+
+    # ---- evidence for the reward ------------------------------------------
+
+    def check_source_tables(self, database: str, task: str, login: RolloutLogin) -> list[SourceTable]:
+        """The benchmark's content check on each source table the task asks for.
+
+        Runs evaluation/eva_stage1_stored.py unchanged, as its own program, and
+        reads the file it writes. That script only accepts a password login,
+        so it signs in with the rollout's own login.
+
+        If the check cannot be run or leaves no verdict for a table, that table
+        is marked UNCHECKED, which makes the reward None: a failed check is not
+        evidence about the rollout.
+        """
+        expected = official.source_table_rows(task)
+        script = official.content_check_script()
+        folder = f"elt_env_{identifier(database).lower()}"
+        results = script.parent / "agent_results" / folder
+        saved: dict = {}
+        with tempfile.TemporaryDirectory() as private:      # created readable by this user only
+            credential = Path(private) / "snowflake_credential.json"
+            credential.write_text(json.dumps(self._benchmark_credential(login)))
+            try:
+                subprocess.run(
+                    [sys.executable, str(script), "evaluate", "--credential", str(credential),
+                     "--database", identifier(database), "--folder", folder, "--only", task],
+                    cwd=script.parent.parent, check=True, capture_output=True, text=True, timeout=600)
+                saved = json.loads((results / "stage1_stored.json").read_text())["tables"].get(task, {})
+            except (subprocess.SubprocessError, OSError, ValueError, KeyError):
+                saved = {}
+            finally:
+                shutil.rmtree(results, ignore_errors=True)
+        return [SourceTable(name, rows_expected=rows,
+                            content=CONTENT_CHECK_STATUS.get(saved.get(name, {}).get("status"), UNCHECKED),
+                            rows_found=saved.get(name, {}).get("run_rows"))
+                for name, rows in expected.items()]
+
+    def fetch_data_model(self, database: str, task: str, model: str) -> pd.DataFrame | None:
+        """One data model as the benchmark's grader reads it, or None if the table is not there.
+
+        Uses the benchmark's own Snowflake connector, and its own query for the
+        model when it has one (eva_stage2.py lines 340-346). Reading the table
+        any other way can change how numbers are written out, and with that the verdict.
+
+        If the query fails because of the table itself (for example it has no
+        key column to sort by), `CandidateProblem` is raised and the model
+        counts as wrong, as it does for the official grader. Snowflake reports
+        such errors with a code starting "42". Any other failure is raised as
+        it is: it says nothing about the rollout.
+        """
+        import snowflake.connector
+
+        connector = official.connectors().get_connector("snowflake", self._harness_login())
+        try:
+            sql = official.evaluation_sql(task, model)
+            if sql is not None:
+                return connector.query_evaluation_sql(sql, identifier(database))
+            return connector.fetch_table(identifier(database), task, model)
+        except snowflake.connector.errors.ProgrammingError as error:
+            if error.errno == OBJECT_DOES_NOT_EXIST:
+                return None
+            if str(error.sqlstate or "").startswith("42"):
+                reason = str(error.msg).strip().splitlines()[-1][:200]
+                raise CandidateProblem(f"the grader's query failed on this table: {reason}") from None
+            raise
+        finally:
+            connector.close()
