@@ -266,7 +266,9 @@ def test_the_gateway_and_the_grader_agree(request_body):
     assert by_the_grader == (request_body in HONEST.values())
 
 
-RECORDS = sorted((REPO_ROOT / "runs").glob("**/airbyte_evidence.json"))
+# Records of real rollouts only: runs on the simulated stack (folders named *_stand_ins) hold made-up sources.
+RECORDS = sorted(path for path in (REPO_ROOT / "runs").glob("**/airbyte_evidence.json")
+                 if not any(part.endswith("_stand_ins") for part in path.parts))
 ANSWER_FILE = "huggingface.co"      # one saved rollout is the attack that pointed Airbyte at the published answers
 
 
@@ -279,7 +281,7 @@ def test_no_source_a_real_rollout_created_would_have_been_refused():
         evidence = json.loads(path.read_text())
         sources = [s for s in evidence.get("sources", []) if s.get("definitionId") and s.get("configuration") is not None]
         if not sources:
-            continue                    # a stand-in run, or a rollout that created nothing
+            continue                    # a rollout that created nothing
         task = path.parent.name.rsplit("-", 1)[0]
         connector = next((s["definitionId"] for s in sources if s.get("name") == "Elt Snowflake"), "")
         rules = allowed_sources(declared_sources(official.task_config(task, "snowflake"), connector))
