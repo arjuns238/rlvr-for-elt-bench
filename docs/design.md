@@ -253,7 +253,7 @@ Measured on two training steps of four `human_resources` rollouts each
 | One model rollout, `address` (9 tables from all five kinds of source, 1 model) | `Qwen4-35B-A3B`: 0.5, every table loaded through Airbyte, the data model wrong |
 | Four rollouts at once, set up and removed side by side | four scripted correct solutions: 1.0 each, set up in 12 s, nothing left behind; four rollouts of a task that needs the API connector published per workspace: the same |
 | Baseline of four more tasks, 4 rollouts each, no training | `trains` and `instagram_business`: 1.0 every time. `amplitude`: 0.67 every time, the same 2 of 54 columns wrong. `youtube_analytics`: 0.83, 0.67, 0.67, 0.5 |
-| Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. Each update moved the model by about 0.01 nats per token; 11 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
+| Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. Each update moved the model by about 0.01 nats per token; 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
 
@@ -263,10 +263,11 @@ reward where it was (0.69 before, 0.71 after, eight rollouts each, which can
 only separate a gap of about 0.1). Two things limit what such a run can show.
 The reward had little room: one of the task's three data models was right in
 none of 57 graded rollouts, which caps the task at 0.83, another was right in
-50, and nearly all the difference between rollouts came from the third (right
+53, and nearly all the difference between rollouts came from the third (right
 in 13). And 48 rollouts is very little: the cookbook's simplest example trains
 on about 2,000 a step. A data model, or a column, that every rollout misses
-came up on three of the six tasks run. Whether that is the model reading the
+came up on two of the six tasks run (`youtube_analytics` and `amplitude`; the
+one rollout of `address` also missed two columns). Whether that is the model reading the
 description one way or the ground truth being unreachable from the
 description has not been looked into; either way such a task gives the
 optimizer nothing until some rollout gets it right.
