@@ -254,7 +254,16 @@ A real rollout needs three things outside this repository.
 
 **A Linux VM** that runs Docker, Airbyte 1.5.1 and the benchmark's source
 containers. `scripts/azure/vm.sh` creates, starts, stops and resizes one on
-Azure. On the VM, in this order:
+Azure. First copy this repository's VM scripts to it, from the laptop, and
+again whenever they change. They have to be at `~/elt-env/scripts/vm/`, with
+their subfolder `documentation/`; the scripts call each other from there, and
+a rollout cannot start without them:
+
+```bash
+rsync -az scripts/vm/ azureuser@<vm address>:elt-env/scripts/vm/
+```
+
+Then on the VM, from `~/elt-env`, in this order:
 
 ```bash
 scripts/vm/install_base.sh
@@ -271,14 +280,6 @@ laptop, the list of names Airbyte may look up:
 ```bash
 uv run --extra snowflake python scripts/airbyte_allowlist.py <task> ... > allowed_names.txt
 # copy it to the VM, then on the VM: scripts/vm/airbyte_dns.sh restrict allowed_names.txt
-```
-
-The scripts under `scripts/vm/` have to be on the VM at `~/elt-env/scripts/vm/`,
-with their subfolder `documentation/` (a rollout cannot start without it).
-Copy the whole folder, and again whenever it changes:
-
-```bash
-rsync -az scripts/vm/ azureuser@<vm address>:elt-env/scripts/vm/
 ```
 
 **A Snowflake account.** `scripts/snowflake/bootstrap.sh` prints SQL for the
