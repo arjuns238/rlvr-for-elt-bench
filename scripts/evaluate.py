@@ -52,6 +52,7 @@ from tinker_cookbook.rl.rollouts import do_group_rollout
 
 from elt_env.airbyte import AirbyteOnHost
 from elt_env.dataset import check_tasks_are_supported
+from elt_env.destination import DESTINATIONS, ground_truth_dir, make_destination
 from elt_env.env import EltEnvGroupBuilder
 from elt_env.leftovers import describe, find_leftovers
 from elt_env.sandbox import DockerHost
@@ -85,6 +86,8 @@ async def main() -> None:
     where.add_argument("--host", help="SSH login of the machine running Docker and Airbyte, e.g. azureuser@1.2.3.4")
     where.add_argument("--stand-ins", action="store_true", help="no VM and no warehouse: try this script only")
     parser.add_argument("--task", action="append", help="task to measure; repeat for several (default: human_resources)")
+    parser.add_argument("--destination", default="snowflake", choices=DESTINATIONS,
+                        help="the warehouse rollouts load into (elt_env/destination.py lists what exists)")
     parser.add_argument("--rollouts", type=int, default=4, help="rollouts per task")
     parser.add_argument("--at-once", type=int, default=4,
                         help="rollouts run side by side; about 4 CPUs each on the VM for a three-table task")
@@ -126,11 +129,10 @@ async def main() -> None:
         for task in tasks:
             write_stand_in_ground_truth(ground_truth, task)
     else:
-        from elt_env.snowflake import SnowflakeDestination
         host = DockerHost(ssh_target=args.host)
-        destination = SnowflakeDestination(REPO_ROOT / "snowflake_credential.json")
+        destination = make_destination(args.destination, REPO_ROOT)
         airbyte = AirbyteOnHost(host)
-        ground_truth = REPO_ROOT / "ground_truth" / "gt_snowflake"
+        ground_truth = ground_truth_dir(destination.name, REPO_ROOT)
         check_tasks_are_supported(tasks, destination.name)
 
     folder = REPO_ROOT / "runs" / ("eval_stand_ins" if args.stand_ins else "eval") / time.strftime("%Y%m%d-%H%M%S")

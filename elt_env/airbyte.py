@@ -49,11 +49,12 @@ class AirbyteOnHost:
     async def delete_workspace(self, workspace_id: str) -> None:
         await self._run("delete-workspace", workspace_id)
 
-    async def publish_api_connector(self, workspace_id: str) -> str:
+    async def publish_api_connector(self, workspace_id: str, destination: str) -> str:
         """Make the benchmark's REST API connector available in one workspace and return its id there.
-        A connector published this way belongs to one workspace (scripts/vm/publish_api_connector.py)."""
+        A connector published this way belongs to one workspace, and the benchmark has one version of
+        it per warehouse (scripts/vm/publish_api_connector.py). `destination` is the warehouse's name."""
         publisher = str(PurePosixPath(self.script).parent / "publish_api_connector.py")
-        result = await self.host.run(["elt-venv/bin/python", publisher, workspace_id], timeout=300)
+        result = await self.host.run(["elt-venv/bin/python", publisher, workspace_id, destination], timeout=300)
         lines = result.stdout.strip().splitlines()
         if result.exit_code != 0 or not lines:
             raise AirbyteError(f"could not publish the API connector: {result.stderr.strip()[-300:]}")

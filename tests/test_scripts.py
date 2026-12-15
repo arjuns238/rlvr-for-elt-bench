@@ -194,3 +194,54 @@ def test_the_breakdown_reads_a_runs_records(tmp_path, capsys, monkeypatch):
     printed = capsys.readouterr().out
     assert "setting up 30 s, slowest rollout done at 105 s, cleaning up 15 s, optimizer step 17 s" in printed
     assert "2 turns, reward 1.0" in printed and "model's replies 5; terraform 60; waiting for syncs 10" in printed
+
+
+# ---------------------------------------------------------------------------
+# The page for reading a run's rollouts (scripts/rollouts_page.py)
+# ---------------------------------------------------------------------------
+
+def a_saved_run(folder, password="p4ssW0rdGenerated99", account="myorg-acct42"):
+    """A run folder with one rollout of two turns, as the training loop and the environment save them.
+    The password shows up the ways a rollout really writes it: in its config, on a curl line, as a flag."""
+    config = f"Airbyte:\n  config:\n    password: {password}\nsnowflake:\n  config:\n    account: {account}\n    database: ELT_ROLLOUT_AB12CD34\n"
+    steps = [
+        {"ac_len": 40, "logs": {"assistant_content": "I'll look around.",
+                                "tool_call_0": 'bash({"command": "cat /workspace/config.yaml"})',
+                                "tool_result_0": json.dumps({"exit_code": 0, "stdout": config, "stderr": ""})}},
+        {"ac_len": 90, "logs": {"tool_call_0": 'bash(' + json.dumps({"command": f"curl -s -u rollout:{password} http://x/api/public/v1/jobs"}) + ')',
+                                "tool_result_0": json.dumps({"exit_code": 7, "stdout": "", "stderr": f"host {account}.snowflakecomputing.com"}),
+                                "tool_call_1": 'bash(' + json.dumps({"command": f"snowsql --password {password} -q 'select 1'"}) + ')',
+                                "tool_result_1": json.dumps({"exit_code": 0, "stdout": "x" * 20000, "stderr": ""})}},
+    ]
+    (folder / "iteration_000000").mkdir(parents=True)
+    (folder / "iteration_000000" / "train_rollout_summaries.jsonl").write_text(json.dumps(
+        {"iteration": 0, "group_idx": 0, "traj_idx": 0, "tags": ["elt_bench", "human_resources"], "total_reward": 0.5, "steps": steps}) + "\n")
+    rollout = folder / "rollouts" / "human_resources-ab12cd34"
+    rollout.mkdir(parents=True)
+    (rollout / "grade.txt").write_text("reward 0.500\n  model m right no  wrong values in A\n")
+    (rollout / "metrics.json").write_text(json.dumps({"models_right": 0, "models_total": 1, "tables_loaded": 2, "tables_total": 2}))
+    return password, account
+
+
+def test_the_rollouts_page_shows_each_turn_and_its_grade(tmp_path):
+    import rollouts_page
+    a_saved_run(tmp_path)
+    (rollout,) = rollouts_page.read_run(tmp_path)["rollouts"]
+    assert rollout["id"] == "ab12cd34" and rollout["reward"] == 0.5 and "wrong values in A" in rollout["grade"]
+    assert rollout["models"] == [0, 1] and rollout["tokens"] == 130
+    looked, queried = rollout["turns"]
+    assert looked["says"] == "I'll look around." and looked["kind"] == "looks around" and not looked["failed"]
+    assert queried["kind"] == "airbyte" and queried["failed"] and [run["exit"] for run in queried["runs"]] == [7, 0]
+    long_output = queried["runs"][1]
+    assert len(long_output["out"]) < 9000 and long_output["cut"] == 20000 - rollouts_page.MAX_OUTPUT_CHARS and long_output["size"] == 20000
+
+
+def test_the_rollouts_page_masks_secrets_wherever_they_appear(tmp_path, monkeypatch):
+    import rollouts_page
+    password, account = a_saved_run(tmp_path)
+    monkeypatch.setattr("sys.argv", ["rollouts_page.py", str(tmp_path)])
+    rollouts_page.main()
+    page = (tmp_path / "rollouts.html").read_text()
+    assert password not in page and account not in page
+    assert "rollout:<masked>" in page and "--password <masked>" in page and "<account>.snowflakecomputing.com" not in page
+    assert "ELT_ROLLOUT_AB12CD34" in page and "I'll look around." in page       # the rest is still there

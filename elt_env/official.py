@@ -41,14 +41,16 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # stops instead of grading with rules nobody here has looked at.
 COMPARATOR_FILE = "evaluation/eva_stage2.py"
 CONNECTORS_FILE = "evaluation/db_connectors.py"
-CONTENT_CHECK_FILE = "evaluation/eva_stage1_stored.py"
+# The benchmark has one content check per warehouse. Only the ones listed here have been
+# read and run by this project; a new warehouse adds its own line and its pin below.
+CONTENT_CHECK_FILES = {"snowflake": "evaluation/eva_stage1_stored.py"}
 DESTINATIONS_FILE = "agents/common/warehouse.py"
 INSTRUCTION_FILE = "agents/claude_agent/run.py"
 NETWORK_GUARD_FILE = "agents/common/network_guard.py"
 PINNED_SHA256 = {
     COMPARATOR_FILE: "a32084b77e6f72b88217c99ce807a57c83e50d22405545c54461f2d740b82e26",
     CONNECTORS_FILE: "c2caca2cd434028d582f424491a9366e3acdd74008070e770fd0249099f9d0c2",
-    CONTENT_CHECK_FILE: "1d2d71d5781b22e29958187e6be11748b361b0d314ac04662929f5c838c0a463",
+    CONTENT_CHECK_FILES["snowflake"]: "1d2d71d5781b22e29958187e6be11748b361b0d314ac04662929f5c838c0a463",
     DESTINATIONS_FILE: "02f6b0f353bb604db4d13f9402ccc88784425a06ad92eda743b1d3e7b65bf0a3",
     INSTRUCTION_FILE: "a5e781ff1720235a3ea47b659c67d808e62794ddc3bcf30fb581daf72f634f39",
     NETWORK_GUARD_FILE: "14f6918ee99f25bdfa8e91ee4f1f0ed13798c0ce8c823b56bc95f5c5a9baa932",
@@ -101,9 +103,12 @@ def connectors():
     return _module(CONNECTORS_FILE)
 
 
-def content_check_script() -> Path:
-    """The benchmark's source-table content check, to be run as a program."""
-    return pinned_file(CONTENT_CHECK_FILE)
+def content_check_script(destination: str) -> Path:
+    """The benchmark's source-table content check for one warehouse, to be run as a program."""
+    if destination not in CONTENT_CHECK_FILES:
+        raise ValueError(f"no content check is pinned for {destination!r}: add the benchmark's script for it "
+                         f"to CONTENT_CHECK_FILES and PINNED_SHA256 in {Path(__file__).name} after checking it")
+    return pinned_file(CONTENT_CHECK_FILES[destination])
 
 
 # ---------------------------------------------------------------------------

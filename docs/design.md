@@ -112,9 +112,26 @@ rule, counting only columns that are computed and not copied. The per-column
 result is already logged with every rollout (`columns_matched`), so the
 comparison can be made on saved rollouts before any training is paid for.
 
-What the surrounding loop adds (the Tinker cookbook's defaults): a rollout
-that hits its turn limit is still graded on what it left; one that runs out of
-context, or whose reply cannot be parsed twice in a row, gets -0.1 ungraded.
+**The grader decides the reward at every ending.** The cookbook's loop calls
+the reward function when the model stops making tool calls or the turns run
+out. In three other cases it ends the rollout without calling it, and by
+default hands out -0.1 of its own: a reply that reaches the token limit for
+one turn, a conversation that no longer fits the context window, and a reply
+that cannot be read as a tool call (after two retries, in the run scripts).
+That number is about the shape of the last reply and says nothing about the
+pipeline, so it is not used. Both of the cookbook's flat rewards are set to
+zero, and a rollout that ends in one of those ways is graded on its warehouse
+like any other (`GradedHoweverItEnds` in `elt_env/env.py`): cut off before
+anything was loaded, it scores 0.0; cut off after finishing, it scores what
+it built. The cookbook's note on why the rollout ended is still logged.
+
+This was found in the twelve-step run of section 6: one rollout's sixth reply
+ran to the 8,192-token limit, and it went into training at -0.1, ungraded. It
+happened once in the 90 rollouts of the five real training runs. Its
+warehouse was empty, so the grader would have said 0.0. The cost of the rule
+is that nothing pushes against a malformed reply as such; a rollout that
+breaks off early is paid for its unfinished work, and the model already makes
+a valid tool call on about 97% of turns.
 
 ## 3. How it is built
 
@@ -154,13 +171,46 @@ not the rollout was graded.
 destination and asks it eight things (`elt_env/destination.py`): make and drop
 a rollout's private space, list the ones that exist, what to write into the
 task's config for it, whether an Airbyte destination points at it, the
-warehouse's addresses, the content check, and reading one data model. Another
-warehouse is one more file with those methods. The isolation rule (one rollout
-cannot reach another's space) is stated there once and checked by a probe each
-warehouse has to pass. The benchmark itself has every task for Redshift and
-Databricks as well; the tests run whole groups under both names with a
-stand-in destination, and the task files, the prompt wording and the config
-section all follow the name. No real destination for either has been written.
+warehouse's addresses, the content check, and reading one data model. The
+isolation rule (one rollout cannot reach another's space) is stated there once
+and checked by a probe each warehouse has to pass.
+
+What another warehouse has to add:
+
+- **one file with those eight methods**, as `snowflake.py` is Snowflake's.
+  This is nearly all of the work, and per-rollout isolation is the hard part
+  of it;
+- **one line in `make_destination`** (`elt_env/destination.py`), where every
+  script gets its destination from a `--destination` name;
+- **the benchmark's content check for it, pinned** in `elt_env/official.py`.
+  The benchmark has a script for each warehouse, but a pin here means the
+  script was read and run, and only Snowflake's has been;
+- **its own account set-up**, as `scripts/snowflake/` and
+  `scripts/vm/push_snowflake_credential.sh` are Snowflake's.
+
+Everything else takes the warehouse's name and follows the benchmark's own
+naming for it: the task files (`elt-bench/<name>/`), the prompt wording, the
+section of `config.yaml`, the input folder on the VM (`inputs/`,
+`inputs_redshift/`, `inputs_databricks/`, read from the benchmark's
+`write_config.py`), the version of the REST API connector
+(`setup/elt_<name>.yaml`; the three differ), and the ground truth
+(`gt_<name>/`).
+
+An earlier version of this text said "one more file" and was wrong: the three
+VM scripts that write and copy a task's files and publish the API connector
+used Snowflake's versions whatever the warehouse, five run scripts built the
+Snowflake destination themselves, and the ground-truth download fetched only
+Snowflake's. The tests had not shown it, because they
+ran other warehouse names against a stand-in that never reached those
+scripts. `tests/test_destination.py` now covers each of these places,
+including a run of the real start script against a made-up home folder, which
+must hand a Redshift rollout Redshift's files and refuse to start when a
+warehouse's files are missing.
+
+What this does not show: the benchmark has every task for Redshift and
+Databricks, but no real destination for either has been written, so no
+rollout has run on them. The claim is that the shared code would hand such a
+rollout the right things, not that one works.
 
 **Why the trainer runs on the laptop.** Grading needs the ground truth and a
 login that can create and drop databases. Neither is on the VM, where
@@ -407,7 +457,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (384), also on Linux at every push. Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (433 on the laptop; the last run on Linux was of 384, before the warehouse plumbing of section 3 and the grading of every ending in section 2 were added). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |

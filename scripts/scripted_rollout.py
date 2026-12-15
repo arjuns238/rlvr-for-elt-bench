@@ -38,10 +38,10 @@ from pathlib import Path
 from tinker_cookbook.renderers.base import ToolCall
 
 from elt_env.airbyte import AirbyteOnHost
+from elt_env.destination import DESTINATIONS, ground_truth_dir, make_destination
 from elt_env.env import EltEnvGroupBuilder
 from elt_env.leftovers import describe, find_leftovers
 from elt_env.sandbox import DockerHost
-from elt_env.snowflake import SnowflakeDestination
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 END_OF_FILE = "ELT_ENV_END_OF_FILE"     # heredoc marker; must not appear in any solution file
@@ -74,6 +74,8 @@ async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--host", required=True, help="SSH login of the machine running Docker and Airbyte, e.g. azureuser@1.2.3.4")
     parser.add_argument("--task", default="human_resources")
+    parser.add_argument("--destination", default="snowflake", choices=DESTINATIONS,
+                        help="the warehouse rollouts load into (elt_env/destination.py lists what exists)")
     parser.add_argument("--policy", choices=["nothing", "solution"], required=True)
     parser.add_argument("--solution-dir", type=Path)
     parser.add_argument("--commands-file", type=Path)
@@ -91,12 +93,12 @@ async def main() -> None:
         commands = solution_commands(args.solution_dir, args.commands_file)
 
     host = DockerHost(ssh_target=args.host)
-    destination = SnowflakeDestination(REPO_ROOT / "snowflake_credential.json")
+    destination = make_destination(args.destination, REPO_ROOT)
     airbyte = AirbyteOnHost(host)
     records = REPO_ROOT / "runs" / "scripted_rollouts"
     builder = EltEnvGroupBuilder(
         task=args.task, group_size=args.parallel, model_name=args.model_name, host=host, destination=destination,
-        airbyte=airbyte, ground_truth_dir=REPO_ROOT / "ground_truth" / "gt_snowflake",
+        airbyte=airbyte, ground_truth_dir=ground_truth_dir(destination.name, REPO_ROOT),
         max_turns=len(commands) + 5, command_timeout=args.command_timeout, records_dir=records)
 
     started = time.monotonic()

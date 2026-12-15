@@ -190,7 +190,7 @@ def test_the_benchmarks_content_check_is_run_as_the_rollout_and_its_verdicts_are
     assert [(t.name, t.rows_expected, t.content, t.rows_found) for t in tables] == [
         ("employee", 25, IDENTICAL, None), ("location", 8, DIFFERENT, 16), ("position", 4, MISSING, None)]
     # The official program, unchanged, on this rollout's database, signed in as the rollout itself.
-    assert seen["command"][1] == str(official.content_check_script())
+    assert seen["command"][1] == str(official.content_check_script("snowflake"))
     assert seen["command"][seen["command"].index("--database") + 1] == "ELT_ROLLOUT_AB12"
     assert seen["credential"] == {"account": "ORG-ACCOUNT", "user": LOGIN.username, "password": LOGIN.password,
                                   "role": LOGIN.role, "warehouse": "ELT_WH"}

@@ -186,11 +186,15 @@ def test_the_same_environment_runs_under_another_warehouses_name(task, warehouse
     assert warehouse.capitalize() in instruction and "Snowflake" not in system + instruction
     request = json.loads(run.host.inputs[0][1])
     assert request["destination"] == warehouse and warehouse in request["config"] and "snowflake" not in request["config"]
+    # The benchmark's API connector has a version per warehouse; a task with tables behind the API asks for its own.
+    asked = {name for _, name in run.airbyte.connectors_asked_for}
+    assert asked == ({warehouse} if task == "address" else set())
 
 
 def test_the_environment_module_never_names_a_warehouse():
-    """A new warehouse is one more file with the methods of destination.Destination (snowflake.py is the one
-    that exists). That only holds while the environment itself knows no warehouse."""
+    """A new warehouse brings a file with the methods of destination.Destination (snowflake.py is the one
+    that exists). That only works while the environment itself knows no warehouse. The other places that
+    depend on the warehouse are covered in test_destination.py."""
     from pathlib import Path
     for module in ("env.py", "reward.py", "dataset.py", "airbyte.py", "sandbox.py"):
         text = (Path(env_module.__file__).parent / module).read_text().lower()

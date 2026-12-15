@@ -18,12 +18,12 @@ could not be loaded. Needs the warehouse credentials (snowflake_credential.json)
 
 from __future__ import annotations
 
-import sys
+import argparse
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from elt_env import official
-from elt_env.snowflake import SnowflakeDestination
+from elt_env.destination import DESTINATIONS, make_destination
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 # A Google Drive download link answers with a redirect to this host.
@@ -34,10 +34,12 @@ SOURCE_CONTAINERS = ["elt-postgres", "elt-mongodb", "elt-localstack", "elt-api",
 
 
 def main() -> None:
-    tasks = sys.argv[1:]
-    if not tasks:
-        raise SystemExit(__doc__)
-    destination = SnowflakeDestination(REPO_ROOT / "snowflake_credential.json")
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("tasks", nargs="+", metavar="task")
+    parser.add_argument("--destination", default="snowflake", choices=DESTINATIONS, help="the warehouse rollouts load into")
+    args = parser.parse_args()
+    tasks = args.tasks
+    destination = make_destination(args.destination, REPO_ROOT)
     names = set(SOURCE_CONTAINERS) | set(destination.allowed_hosts())
     for task in tasks:
         for flat_file in official.task_config(task, destination.name).get("flat_files", []):

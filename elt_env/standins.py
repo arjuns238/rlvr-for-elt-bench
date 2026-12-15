@@ -183,6 +183,7 @@ class StandInAirbyte:
         self.destination = destination
         self.workspaces: set[str] = set()
         self.database_of_workspace: dict[str, str] = {}
+        self.connectors_asked_for: list[tuple[str, str]] = []     # (workspace, warehouse) of each request
 
     async def create_workspace(self, name):
         workspace = f"workspace-of-{name}"
@@ -193,7 +194,12 @@ class StandInAirbyte:
     async def delete_workspace(self, workspace_id):
         self.workspaces.discard(workspace_id)
 
-    async def publish_api_connector(self, workspace_id):
+    async def publish_api_connector(self, workspace_id, destination):
+        self.connectors_asked_for.append((workspace_id, destination))
+        return self._api_connector(workspace_id)
+
+    @staticmethod
+    def _api_connector(workspace_id):
         return f"api-connector-of-{workspace_id}"
 
     async def evidence(self, workspace_id):
@@ -206,7 +212,7 @@ class StandInAirbyte:
         # Each table's source is exactly the one the task declares for it. A table behind the
         # benchmark's API comes from the connector published into this rollout's workspace.
         declared = {table.lower(): rule for table, rule in declared_sources(
-            official.task_config(task, warehouse), await self.publish_api_connector(workspace_id)).items()}
+            official.task_config(task, warehouse), self._api_connector(workspace_id)).items()}
         return {
             "connections": [{"connectionId": f"c-{t}", "sourceId": f"s-{t}", "destinationId": "d"} for t in rows],
             "sources": [{"sourceId": f"s-{t}", **source_like(declared[t.lower()])} for t in rows],

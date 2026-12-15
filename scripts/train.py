@@ -52,6 +52,7 @@ from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy
 
 from elt_env.airbyte import AirbyteOnHost
 from elt_env.dataset import EltDatasetBuilder
+from elt_env.destination import DESTINATIONS, ground_truth_dir, make_destination
 from elt_env.env import EltEnvGroupBuilder
 from elt_env.leftovers import describe, find_leftovers
 from elt_env.sandbox import DockerHost
@@ -141,6 +142,8 @@ async def main() -> None:
     where.add_argument("--host", help="SSH login of the machine running Docker and Airbyte, e.g. azureuser@1.2.3.4")
     where.add_argument("--stand-ins", action="store_true", help="no VM and no warehouse: try the training loop only")
     parser.add_argument("--task", action="append", help="task to train on; repeat for several (default: human_resources)")
+    parser.add_argument("--destination", default="snowflake", choices=DESTINATIONS,
+                        help="the warehouse rollouts load into (elt_env/destination.py lists what exists)")
     parser.add_argument("--model-name", default="Qwen/Qwen4-35B-A3B:peft:262144")
     parser.add_argument("--renderer-name", default=None,
                         help="prompt format; default: the one the cookbook recommends for the model. It decides how many "
@@ -189,11 +192,10 @@ async def main() -> None:
         for task in tasks:
             write_stand_in_ground_truth(ground_truth, task)
     else:
-        from elt_env.snowflake import SnowflakeDestination
         host = DockerHost(ssh_target=args.host)
-        destination = SnowflakeDestination(REPO_ROOT / "snowflake_credential.json")
+        destination = make_destination(args.destination, REPO_ROOT)
         airbyte = AirbyteOnHost(host)
-        ground_truth = REPO_ROOT / "ground_truth" / "gt_snowflake"
+        ground_truth = ground_truth_dir(destination.name, REPO_ROOT)
 
     log_path = Path(args.log_path) if args.log_path else (
         REPO_ROOT / "runs" / ("train_stand_ins" if args.stand_ins else "train") / time.strftime("%Y%m%d-%H%M%S"))

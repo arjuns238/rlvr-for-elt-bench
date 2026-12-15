@@ -17,7 +17,9 @@ import asyncio
 import json
 
 import pytest
-from tinker_cookbook.renderers.base import ToolCall
+import tinker
+from tinker_cookbook.renderers.base import ParseTermination, ToolCall, UnparsedToolCall
+from tinker_cookbook.rl.types import InitialObservationOverflow
 
 import elt_env.env as env_module
 from elt_env.env import EltEnvGroupBuilder, GradingFailed
@@ -361,6 +363,142 @@ def test_a_rollout_stopped_by_the_turn_limit_is_still_graded(world):
     env = run(builder.make_envs())[0]
     step = run(env.message_env.step(bash_call("echo still working")))
     assert step.episode_done and step.reward == 1.0 and step.metrics["max_turns"] == 1.0
+
+
+# ---------------------------------------------------------------------------
+# A rollout the cookbook ends by itself is graded too
+# ---------------------------------------------------------------------------
+#
+# The cookbook ends a rollout without calling the reward function when a reply reaches the
+# limit on tokens for a turn, when the conversation no longer fits the context window, and
+# when a reply cannot be read. Its own reward for these is -0.1. Here each one is graded on
+# the warehouse instead. These tests go through `env.step`, as the cookbook's runner does.
+
+class ScriptedRenderer(FakeRenderer):
+    """A prompt format that "reads" each reply as the next message it was given, and whose prompts
+    have a chosen length (for the context window)."""
+
+    def __init__(self, replies=(), prompt_tokens=3):
+        self.replies = list(replies)
+        self.prompt_tokens = prompt_tokens
+
+    def build_generation_prompt(self, messages, **kwargs):
+        return tinker.ModelInput.from_ints(list(range(self.prompt_tokens)))
+
+    def parse_response(self, action):
+        return self.replies.pop(0)
+
+
+def cookbook_ended(world, monkeypatch, replies=(), prompt_tokens=3, **builder_options):
+    """One rollout's environment, with a prompt format that gives the scripted replies."""
+    builder, _, destination, _ = world
+    renderer = ScriptedRenderer(replies, prompt_tokens)
+    monkeypatch.setattr(env_module, "get_renderer", lambda name, tokenizer: renderer)
+    for name, value in builder_options.items():
+        setattr(builder, name, value)
+    return builder, destination, run(builder.make_envs())[0]
+
+
+CUT_OFF = {"stop_reason": "length"}      # what the cookbook's runner passes when a reply reached the token limit
+UNREADABLE = ({"role": "assistant", "content": "", "unparsed_tool_calls": [
+    UnparsedToolCall(raw_text='<tool_call>{"name": "bash", oops', error="Invalid JSON")]}, ParseTermination.STOP_SEQUENCE)
+BROKEN_OFF = ({"role": "assistant", "content": "half a rep"}, ParseTermination.MALFORMED)
+
+
+def test_a_reply_cut_off_at_the_token_limit_ends_the_rollout_with_its_grade(world, monkeypatch):
+    """The warehouse holds a finished pipeline; the last reply ran too long. That is still a finished pipeline."""
+    builder, _, env = cookbook_ended(world, monkeypatch)
+    step = run(env.step([1, 2, 3], extra=CUT_OFF))
+    assert step.episode_done and step.reward == 1.0
+    assert step.metrics["stop/max_tokens"] == 1.0 and step.metrics["graded_after_cookbook_ended_it"] == 1.0
+    assert step.metrics["official_models_matched"] == 2                       # the grade's own numbers are logged
+    assert builder.grades[builder.rollouts[0].rollout_id].reward == 1.0
+    assert "reward 1.000" in (builder.records_dir / builder.rollouts[0].rollout_id / "grade.txt").read_text()
+
+
+def test_a_reply_cut_off_before_anything_was_built_scores_zero_not_less(world, monkeypatch):
+    builder, destination, env = cookbook_ended(world, monkeypatch)
+    destination.tables_loaded = destination.models_built = False
+    assert run(env.step([1, 2, 3], extra=CUT_OFF)).reward == 0.0
+
+
+@pytest.mark.parametrize("reply, why", [(UNREADABLE, "parse_error"), (BROKEN_OFF, "parse_error")],
+                         ids=["a tool call that cannot be read", "a reply that broke off"])
+def test_a_reply_that_cannot_be_read_ends_the_rollout_with_its_grade(world, monkeypatch, reply, why):
+    builder, destination, env = cookbook_ended(world, monkeypatch, replies=[reply])
+    destination.models_built = False                                          # tables loaded, no models: 0.5
+    step = run(env.step([1, 2, 3]))
+    assert step.episode_done and step.reward == 0.5 and step.metrics[why] == 1.0
+    assert step.metrics["graded_after_cookbook_ended_it"] == 1.0
+
+
+def test_with_the_run_scripts_retry_rule_an_unreadable_reply_is_retried_then_graded(world, monkeypatch):
+    """train.py, evaluate.py and model_rollout.py let a rollout try again twice after a tool call that cannot
+    be read. The tries earn nothing either way, and when they are used up the warehouse is graded."""
+    from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy
+    builder, destination, env = cookbook_ended(world, monkeypatch, replies=[UNREADABLE] * 3,
+                                               parse_error_policy=ParseErrorPolicy(max_consecutive=2))
+    destination.models_built = False
+    first, second = run(env.step([1])), run(env.step([1]))
+    assert not first.episode_done and not second.episode_done and first.reward == second.reward == 0.0
+    assert not builder.grades                                                 # nothing is graded while it may still go on
+    last = run(env.step([1]))
+    assert last.episode_done and last.reward == 0.5 and last.metrics["stop/parse_error"] == 1.0
+    assert last.metrics["graded_after_cookbook_ended_it"] == 1.0
+
+
+def test_a_conversation_that_outgrew_the_context_window_ends_the_rollout_with_its_grade(world, monkeypatch):
+    """The first prompt fits; after one command the next prompt would not. The cookbook stops there."""
+    builder, _, env = cookbook_ended(world, monkeypatch, replies=[(bash_call("echo hello"), ParseTermination.STOP_SEQUENCE)],
+                                     max_trajectory_tokens=10, max_generation_tokens=1)
+    env._inner.renderer.prompt_tokens = 50      # the conversation after the command
+    step = run(env.step([1, 2, 3]))
+    assert step.episode_done and step.reward == 1.0 and step.metrics["context_overflow"] == 1.0
+
+
+def test_a_task_whose_first_prompt_is_already_too_long_is_graded_as_nothing_done(world, monkeypatch):
+    builder, destination, env = cookbook_ended(world, monkeypatch, prompt_tokens=50,
+                                               max_trajectory_tokens=10, max_generation_tokens=1)
+    destination.tables_loaded = destination.models_built = False
+    first = run(env.initial_observation())
+    assert isinstance(first, InitialObservationOverflow) and first.reward == 0.0
+    assert first.metrics["stop/max_tokens"] == 1.0 and first.metrics["graded_after_cookbook_ended_it"] == 1.0
+
+
+def test_a_rollout_that_ended_by_itself_is_graded_once(world, monkeypatch):
+    """The usual ending already called the reward function; the wrapper must not grade again."""
+    builder, _, env = cookbook_ended(world, monkeypatch, replies=[(FINISHED, ParseTermination.STOP_SEQUENCE)])
+    gradings = []
+    grade_once = builder.collect_and_grade
+
+    async def counted(rollout):
+        gradings.append(rollout.rollout_id)
+        return await grade_once(rollout)
+
+    builder.collect_and_grade = counted
+    step = run(env.step([1, 2, 3]))
+    assert step.episode_done and step.reward == 1.0 and len(gradings) == 1
+    assert "graded_after_cookbook_ended_it" not in step.metrics
+
+
+def test_a_rollout_that_goes_on_is_not_graded(world, monkeypatch):
+    builder, _, env = cookbook_ended(world, monkeypatch, replies=[(bash_call("echo hello"), ParseTermination.STOP_SEQUENCE)])
+    step = run(env.step([1, 2, 3]))
+    assert not step.episode_done and step.reward == 0.0 and not builder.grades
+
+
+def test_a_failed_grading_at_such_an_ending_raises_instead_of_scoring_zero(world, monkeypatch):
+    builder, destination, env = cookbook_ended(world, monkeypatch)
+    destination.check_fails = True
+    with pytest.raises(GradingFailed):
+        run(env.step([1, 2, 3], extra=CUT_OFF))
+
+
+def test_the_cookbooks_own_penalties_are_switched_off(world, monkeypatch):
+    """Nothing the cookbook hands out by itself can reach the optimizer: both of its flat rewards are zero."""
+    _, _, env = cookbook_ended(world, monkeypatch)
+    assert env.failed_parse_reward == 0.0 and env.context_overflow_reward == 0.0
+    assert env.message_env.failed_parse_reward == 0.0
 
 
 # ---------------------------------------------------------------------------

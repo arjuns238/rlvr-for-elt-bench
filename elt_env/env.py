@@ -8,7 +8,8 @@ calls a reward function once. This file supplies what is specific to ELT-Bench:
                workspace and its own container (`_start_rollout`)
   the tool     one bash tool that runs in that container (`BashTool`)
   the reward   collect the evidence the rollout left behind and hand it to
-               reward.grade (`_reward_function`)
+               reward.grade (`_reward_function`), however the rollout ended
+               (`GradedHoweverItEnds`)
   cleaning up  remove all three again, whether or not the rollout was graded
                (`cleanup`)
 
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import logging
 import time
@@ -37,7 +39,7 @@ from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy
 from tinker_cookbook.rl.rollout_presets import RolloutConfig
 from tinker_cookbook.rl.rollout_strategy import MinViableGroup, RolloutStrategy
-from tinker_cookbook.rl.types import Env, EnvGroupBuilder
+from tinker_cookbook.rl.types import Env, EnvGroupBuilder, InitialObservationOverflow
 from tinker_cookbook.tool_use import ToolResult, build_agent_tool_env, simple_tool_result, tool
 
 from elt_env import official
@@ -72,6 +74,56 @@ class GradingFailed(RuntimeError):
     retries or drops the rollout. A zero here would be trained on as if the
     rollout had failed the task.
     """
+
+
+class GradedHoweverItEnds(Env):
+    """The cookbook's environment for one rollout, with one change: a rollout the cookbook ends
+    by itself is graded like any other.
+
+    The cookbook's loop calls the reward function when the model stops making tool calls or the
+    turns run out. In three other cases it ends the rollout without calling it and hands out a
+    flat reward of its own (-0.1 by default):
+
+      - a reply reached the limit on tokens for one turn;
+      - the conversation no longer fits the model's context window;
+      - a reply could not be read as a tool call.
+
+    That number says the reply was malformed and nothing about the pipeline. The reward here is
+    for what is in the warehouse, whatever the last reply looked like, as it already is for a
+    rollout that runs out of turns. So when the cookbook ends a rollout that has not been graded,
+    the reward function is called and its result replaces the cookbook's number. A rollout cut
+    off before it loaded anything scores 0.0; one cut off after finishing scores what it built.
+    The cookbook's own note on why the rollout ended (`stop/max_tokens`, `parse_error`) is kept.
+
+    If that grading cannot be done it raises, as it does at a normal ending, and the rollout is
+    dropped from its group.
+    """
+
+    def __init__(self, inner: Env, grade_now, already_graded):
+        self._inner = inner
+        self._grade_now = grade_now                 # async () -> (reward, metrics)
+        self._already_graded = already_graded       # () -> bool: has the reward function been called?
+
+    def __getattr__(self, name: str):
+        # Everything else (`message_env`, the settings the cookbook's runner looks for) is the inner one's.
+        if name.startswith("__") or name == "_inner":
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
+    async def _graded(self, ended):
+        if self._already_graded():
+            return ended
+        reward, metrics = await self._grade_now()
+        return dataclasses.replace(ended, reward=reward,
+                                   metrics={**ended.metrics, **metrics, "graded_after_cookbook_ended_it": 1.0})
+
+    async def initial_observation(self):
+        first = await self._inner.initial_observation()
+        return await self._graded(first) if isinstance(first, InitialObservationOverflow) else first
+
+    async def step(self, action, *, extra=None):
+        result = await self._inner.step(action, extra=extra)
+        return await self._graded(result) if result.episode_done else result
 
 
 class BashTool:
@@ -119,6 +171,7 @@ class Rollout:
     airbyte_workspace: str | None = None
     sandbox: DockerSandbox | None = None
     seconds: dict[str, float] = field(default_factory=dict)   # where the environment's own time went, part by part
+    grading_begun: bool = False            # the reward function has been called for this rollout
 
 
 class EltEnvGroupBuilder(EnvGroupBuilder):
@@ -215,19 +268,29 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         for rollout in started:
             rollout.seconds.update(watch.seconds)
             bash_tool = BashTool(rollout.sandbox, self.command_timeout)
-            envs.append(build_agent_tool_env(
+            reward_function = self._reward_function(rollout)
+            cookbook_env = build_agent_tool_env(
                 renderer=renderer,
                 tools=[bash_tool.bash],
                 initial_messages=self._initial_messages(rollout, renderer, bash_tool),
-                reward_fn=self._reward_function(rollout),
+                reward_fn=reward_function,
                 max_turns=self.max_turns,
                 max_trajectory_tokens=self.max_trajectory_tokens,
                 max_generation_tokens=self.max_generation_tokens,
+                # The cookbook's own rewards for a malformed or over-long reply (-0.1 by default).
+                # No such reward is given here: a rollout that ends that way is graded on its
+                # warehouse (GradedHoweverItEnds), and a reply that fails without ending the
+                # rollout earns nothing either way.
+                failed_parse_reward=0.0,
+                context_overflow_reward=0.0,
                 # A model may put several commands in one reply. They share one
                 # shell and one set of files, so they run one after another in
                 # the order given, not side by side (the cookbook's default).
                 rollout_config=RolloutConfig(parse_errors=self.parse_error_policy, tool_execution="sequential"),
-            ))
+            )
+            envs.append(GradedHoweverItEnds(
+                cookbook_env, grade_now=lambda reward_function=reward_function: reward_function([]),
+                already_graded=lambda rollout=rollout: rollout.grading_begun))
         return envs
 
     async def _start_rollout(self, sources_at_start: str) -> Rollout:
@@ -244,7 +307,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         task_config = official.task_config(self.task, self.destination.name)
         airbyte_values = {"workspace_id": rollout.airbyte_workspace}
         if "custom_api" in task_config:     # tables behind the benchmark's REST API need its connector
-            rollout.api_connector = await self.airbyte.publish_api_connector(rollout.airbyte_workspace)
+            rollout.api_connector = await self.airbyte.publish_api_connector(
+                rollout.airbyte_workspace, self.destination.name)
             airbyte_values["custom_api_definition_id"] = rollout.api_connector
         watch.lap("setup_airbyte_seconds")
 
@@ -291,6 +355,7 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         """The function the cookbook's loop calls once, when the rollout ends."""
 
         async def reward(history: list[Message]) -> tuple[float, dict[str, float]]:
+            rollout.grading_begun = True
             result = await self.collect_and_grade(rollout)
             if result.reward is None:
                 raise GradingFailed(f"{rollout.rollout_id}: " + "; ".join(result.could_not_grade))

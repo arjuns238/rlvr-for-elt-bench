@@ -9,12 +9,13 @@
 #        "config": { ...values to set in the task's config.yaml... },
 #        "allowed_sources": [ ...the Airbyte sources this rollout may have... ]}
 #
-# The workspace is a copy of the benchmark's generated input folder for the task,
+# The workspace is a copy of the benchmark's generated input folder for the task
+# and for the warehouse named under "destination" (input_folder.py finds it),
 # without the *_credential.json file. The values under "config" are then written
 # into its config.yaml (nested, key by key). The environment sends them: this
 # rollout's warehouse database and login, and its Airbyte workspace. They come
 # on standard input because command-line arguments show up in process lists.
-# This script knows nothing about any particular warehouse.
+# This script knows nothing about any particular warehouse: it passes the name on.
 #
 # "allowed_sources" is saved next to the guard, outside the workspace, before the
 # container exists. The rollout's Airbyte gateway reads it once and refuses to keep
@@ -45,8 +46,14 @@ NETWORK="elt-docker_elt_network"
 mkdir -p "$RUN_DIR/logs" "$GUARD_DIR"
 rm -rf "$WORKSPACE"; mkdir -p "$WORKSPACE"
 
-# 1. Copy the task's inputs, leaving out the credential file.
-for item in "$BENCH_DIR/inputs/$TASK"/*; do
+# 1. Copy the task's inputs for this rollout's warehouse, leaving out the credential file.
+#    The benchmark writes one input folder per warehouse; input_folder.py finds the right one
+#    and stops this script if it is not there.
+HERE="$(dirname "${BASH_SOURCE[0]}")"
+DESTINATION="$(ROLLOUT_REQUEST="$REQUEST" "$VENV/bin/python" -c \
+  'import json, os; print(json.loads(os.environ["ROLLOUT_REQUEST"])["destination"])')"
+INPUTS="$("$VENV/bin/python" "$HERE/input_folder.py" "$BENCH_DIR" "$DESTINATION" "$TASK")"
+for item in "$INPUTS"/*; do
   case "$item" in *_credential.json) continue ;; esac
   cp -r "$item" "$WORKSPACE/"
 done
@@ -56,11 +63,11 @@ done
 #     web; a rollout here can do neither, so what it is allowed to ask Airbyte beyond the
 #     benchmark's own pages is written down for it (documentation/job_logs.md: why a sync failed).
 mkdir -p "$WORKSPACE/documentation"
-cp "$(dirname "${BASH_SOURCE[0]}")"/documentation/*.md "$WORKSPACE/documentation/"
+cp "$HERE"/documentation/*.md "$WORKSPACE/documentation/"
 
-# 2. Write this rollout's values into config.yaml, save the list of sources it may
-#    have for the gateway, and note which warehouse it is.
-DESTINATION="$(ROLLOUT_REQUEST="$REQUEST" "$VENV/bin/python" - "$WORKSPACE/config.yaml" "$GUARD_DIR/allowed_sources.json" <<'EOF'
+# 2. Write this rollout's values into config.yaml, and save the list of sources it may
+#    have for the gateway.
+ROLLOUT_REQUEST="$REQUEST" "$VENV/bin/python" - "$WORKSPACE/config.yaml" "$GUARD_DIR/allowed_sources.json" <<'EOF'
 import json, os, sys, yaml
 
 def merge(target, values):
@@ -76,9 +83,7 @@ config = yaml.safe_load(open(sys.argv[1]))
 merge(config, request["config"])
 yaml.safe_dump(config, open(sys.argv[1], "w"), sort_keys=False)
 json.dump(request.get("allowed_sources", []), open(sys.argv[2], "w"), indent=1)
-print(request["destination"])
 EOF
-)"
 chmod 600 "$WORKSPACE/config.yaml"
 
 # 3. Start the guard, which sets up this rollout's Airbyte gateway, works out
@@ -102,7 +107,7 @@ IMAGE="elt-swe"; GUARD_ARGUMENTS=()
 if [[ "${ELT_OPEN_NETWORK:-}" != "1" ]]; then
   IMAGE="elt-swe:restricted"
   rm -f "$GUARD_DIR/ready.json" "$GUARD_DIR/enforced" "$GUARD_DIR/failed"
-  nohup "$VENV/bin/python" "$(dirname "${BASH_SOURCE[0]}")/rollout_guard.py" "$RUN" "$DESTINATION" \
+  nohup "$VENV/bin/python" "$HERE/rollout_guard.py" "$RUN" "$DESTINATION" \
     > "$GUARD_DIR/log" 2>&1 < /dev/null &
   wait_for_guard "$GUARD_DIR/ready.json" 120
   # The guard's settings for `docker run`: drop all capabilities, and send web traffic through its proxy.

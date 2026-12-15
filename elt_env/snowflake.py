@@ -199,7 +199,7 @@ class SnowflakeDestination:
         evidence about the rollout.
         """
         expected = official.source_table_rows(task)
-        script = official.content_check_script()
+        script = official.content_check_script(self.name)
         folder = f"elt_env_{identifier(database).lower()}"
         results = script.parent / "agent_results" / folder
         saved: dict = {}

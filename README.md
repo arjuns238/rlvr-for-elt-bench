@@ -21,7 +21,7 @@ uv sync                         # uses Python 3.11 (.python-version), which uv d
 uv run pytest
 ```
 
-About 380 tests, a minute and a half. They need no account, no key and no network:
+About 430 tests, a minute and a half. They need no account, no key and no network:
 every test runs with outside connections refused. `.github/workflows/tests.yml`
 runs the same three commands on Linux at every push.
 
@@ -52,6 +52,7 @@ models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
 | `test_env.py` | one group's set-up, tool, grading and cleanup, including a run stopped half way |
 | `test_airbyte.py`, `test_gateway.py` | reading Airbyte's records; the gateway that keeps only declared sources and lets a rollout read the record and log of its own jobs; the page that documents this |
 | `test_snowflake.py` | what the Snowflake destination asks Snowflake to do, against a recording connection; that every destination has the same methods |
+| `test_destination.py` | every place outside the destination file that depends on the warehouse: the lookup by name, the task files a rollout is given (the real start script, run against a made-up home folder), the API connector's version, the content check |
 | `test_dataset.py`, `test_scripts.py` | the training batches; cutting a training run short; the evaluation summary; the timing breakdown |
 | `test_official.py`, `test_sandbox.py`, `test_dry_run_parity.py` | the benchmark's own code as used here; running commands; replay of a hand-solved task against the official grader |
 
@@ -224,6 +225,12 @@ right when the benchmark's own comparison function says it matches the ground
 truth. Nothing in between earns credit. `elt_env/reward.py` has the rules and
 `tests/test_reward.py` shows each one on a small example.
 
+The grader decides the reward however a rollout ends. The cookbook's loop ends
+a rollout by itself when a reply is cut off at the token limit, the
+conversation outgrows the context window or a reply cannot be read, and by
+default gives it -0.1 without grading. Here those rollouts are graded on their
+warehouse like any other, and the cookbook's flat rewards are set to zero.
+
 ## Layout
 
 | Path | What is there |
@@ -232,11 +239,11 @@ truth. Nothing in between earns credit. `elt_env/reward.py` has the rules and
 | `elt_env/official.py` | The only file that touches the benchmark's code. |
 | `elt_env/env.py` | One group of rollouts: set-up, the shell tool, grading, cleanup. |
 | `elt_env/sandbox.py` | Running commands in a rollout's container, over SSH. |
-| `elt_env/destination.py`, `elt_env/snowflake.py` | What a warehouse must provide, and Snowflake's version. |
+| `elt_env/destination.py`, `elt_env/snowflake.py` | What a warehouse must provide and what adding one takes, and Snowflake's version. |
 | `elt_env/airbyte.py` | Reading Airbyte's records. |
 | `elt_env/dataset.py` | Batches of task groups for the cookbook's training loop. |
 | `elt_env/standins.py` | Stand-ins for the VM, warehouse and Airbyte, for tests. They work for every task and warehouse name. |
-| `scripts/` | The commands above (`model_rollout.py`, `train.py`, `evaluate.py`, `scripted_rollout.py`, `time_breakdown.py`), plus set-up scripts for Azure, Snowflake and the VM. |
+| `scripts/` | The commands above (`model_rollout.py`, `train.py`, `evaluate.py`, `scripted_rollout.py`, `time_breakdown.py`), `rollouts_page.py` (one HTML page for reading a training run's rollouts turn by turn, with secrets masked), plus set-up scripts for Azure, Snowflake and the VM. |
 | `tests/` | The tests. |
 | `docs/design.md` | The design. |
 
@@ -296,11 +303,24 @@ took 14 minutes on 4 CPUs.
 
 ## Supported tasks and warehouses
 
-- **Warehouse:** Snowflake. Another warehouse is one file implementing
-  `elt_env/destination.py`; the environment does not name Snowflake. The
-  benchmark has every task for Redshift and Databricks too, and the tests run
-  the environment under both names with a stand-in destination. No real
-  Redshift or Databricks destination has been written.
+- **Warehouse:** Snowflake. The environment does not name it. The scripts
+  that run rollouts or prepare for them (`train.py`, `evaluate.py`,
+  `model_rollout.py`, `scripted_rollout.py`, `airbyte_allowlist.py`,
+  `download_ground_truth.py`) take `--destination` (default `snowflake`), and
+  the task files, the input folder on the VM, the API connector's version and
+  the ground truth all follow that name by the benchmark's own naming. Another warehouse adds one
+  file implementing `elt_env/destination.py`, one line in `make_destination`
+  there, the benchmark's content check for it pinned in `elt_env/official.py`,
+  and its own account set-up scripts (the top of `elt_env/destination.py`
+  lists these). The benchmark has every task for Redshift and Databricks too;
+  the tests run the environment under both names with a stand-in destination
+  and check each place the name is used (`tests/test_destination.py`). No
+  real Redshift or Databricks destination has been written, so no rollout has
+  run on either. A few helpers for checks done by hand are Snowflake's only:
+  `scripts/vm/grade_official.sh` (the official grader on one database),
+  `scripts/task_overview.py` (reads the Snowflake copy of the task files),
+  `scripts/time_breakdown.py` (recognises warehouse queries by Snowflake's
+  tools) and the probes under `scripts/probes/`.
 - **Tasks:** the Airbyte check has been verified on real records for all five
   kinds of source the benchmark uses (Postgres, MongoDB, files on S3, flat
   files, and the benchmark's REST API connector, which is published into each
