@@ -16,6 +16,7 @@ were closed are in [docs/design.md](docs/design.md).
 ### 1. Tests, with no credentials
 
 ```bash
+# needs git and uv (https://docs.astral.sh/uv/getting-started/installation/)
 scripts/setup_benchmark.sh      # fetches ELT-Bench at the pinned commit into third_party/ (no account needed)
 uv sync                         # uses Python 3.11 (.python-version), which uv downloads if it is missing
 uv run pytest
@@ -130,7 +131,10 @@ of a training run spent its time.
 | Twelve training steps on `youtube_analytics`, 4 rollouts each (`Qwen4-35B-A3B`, `ppo`, learning rate 1e-5, 16 CPUs), with 8 rollouts before (the baseline's four plus the first step's four, all from the base weights) and 8 after | 48 rollouts started, 45 graded (2 dropped by the 30-minute limit, 1 ended by the cookbook's loop without grading). Mean reward 0.69 over steps 0 to 5 and 0.67 over steps 6 to 11. Before, from the base weights: 0.69. After, from the trained weights: 0.71. **No learning is visible**, and 8 rollouts against 8 could only show a gap of about 0.1 or more. 10 of the 12 groups had rewards that differed, set-up took 9 to 11 s a step, nothing was left behind. 3 h 40 min, about $4.60 of Tinker |
 | Two training steps, 4 rollouts of `human_resources` each (`Qwen4-35B-A3B`, `ppo`, 16 CPUs) | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 rollouts graded; both steps applied; about 10 minutes a step; $0.70 of Tinker; no source refused by the gateway; nothing left behind |
 | Final check (commit `ac9d648`): three tasks drawn at random from those not yet run (`cs_semester`, `linkedin`, `genes`), six training steps (`Qwen4-35B-A3B`, `ppo`, 16 CPUs) | six steps, each one group of four rollouts, each task twice. Rewards: `linkedin` 0.5, 1.0, 1.0, 0.5 then 1.0, 0.5, 1.0, 1.0; `genes` 1.0, 1.0, 0.5, 1.0 then 1.0, 1.0, 1.0, 0.5; `cs_semester` 0.83, 0.83, 1.0, 1.0 then 0.67, 0.83, 0.5, 1.0. All 24 rollouts graded, every table loaded through Airbyte in every one, all six groups had differing rewards, all six steps applied; 10 to 21 minutes a step, 97 minutes in all, $3.15 of Tinker; no source refused; nothing left behind. One rollout had five syncs fail, read the reason at the documented address, rewrote its destination and scored 1.0 |
-| After the warehouse plumbing and the grading of every ending (commit `156cab1`): the changed VM scripts on the real stack, no model | scripts on the VM identical to the commit by checksum; `setup_airbyte_connector.sh address snowflake` ran through; one do-nothing rollout of `address` (nine tables, one behind the API): set up in 21 s with the API connector published by the new publisher, reward 0.0, nothing left behind. No model rollout and no training step has run on this code: the final check above is of commit `ac9d648` |
+| After the warehouse plumbing and the grading of every ending (commit `156cab1`): the changed VM scripts on the real stack, no model | scripts on the VM identical to the commit by checksum; `setup_airbyte_connector.sh address snowflake` ran through; one do-nothing rollout of `address` (nine tables, one behind the API): set up in 21 s with the API connector published by the new publisher, reward 0.0, nothing left behind. No model rollout or training step has run on the real stack with this code: the final check above is of commit `ac9d648` |
+| The same code with a real model on Tinker, on stand-ins (no VM): the README's two commands, and a training step with the per-turn token limit set to 8 to force the cut-off ending | two training steps applied (rewards differed in both groups, 15,025 tokens trained on, under 2 cents); one model rollout ran 9 turns and was graded; in the forced run all four rollouts were ended by the cookbook at the token limit, all four were graded by the reward function (0.5, 0.5, 0.5, 1.0 from the stand-in), none below zero, and the step applied. Stand-in grades are not results |
+| The README followed from nothing: a fresh clone and a second, new VM (2026-12-15, 42 minutes of a 4-CPU VM, deleted afterwards) | three things failed as written and are fixed: the copy step needed a folder that did not exist yet, the VM scripts were not marked executable, and the scripts' own usage lines disagreed with the README. After that every step ran through. From the fresh clone against the new VM: do-nothing rollout of `human_resources` 0.0, the saved hand solution 1.0 (every table loaded through Airbyte, both models right), nothing left behind. The Snowflake account was the existing one; its set-up from nothing was not repeated |
+| Everything on one machine: the repository cloned on that VM, `--host azureuser@localhost` | do-nothing rollout 0.0 and the saved solution 1.0, nothing left behind |
 
 Which state of the code each row ran on: the final check ran on the code as it is; the side-by-side check, the baseline
 and the twelve training steps ran before a rollout could read its failed jobs. The two training steps, the single scripted
@@ -260,6 +264,7 @@ their subfolder `documentation/`; the scripts call each other from there, and
 a rollout cannot start without them:
 
 ```bash
+ssh azureuser@<vm address> 'mkdir -p elt-env/scripts'      # the first time
 rsync -az scripts/vm/ azureuser@<vm address>:elt-env/scripts/vm/
 ```
 
@@ -280,13 +285,27 @@ scripts/vm/setup_airbyte_connector.sh       # after push_snowflake_credential.sh
 scripts/vm/build_agent_image.sh             # builds elt-swe and elt-swe:restricted
 ```
 
-Each script's first lines say what it does and what it needs. Then, from the
-laptop, the list of names Airbyte may look up:
+Each script's first lines say what it does and what it needs. On a new 4-CPU
+VM they took about 22 minutes in all: the base install 1.5, Airbyte 11, the
+benchmark and its data 2.5, one task's sources 1.5, the connector a few
+seconds, the two images 4.5. Then, from the laptop, the list of names Airbyte
+may look up:
 
 ```bash
 uv run --extra snowflake python scripts/airbyte_allowlist.py <task> ... > allowed_names.txt
 # copy it to the VM, then on the VM: scripts/vm/airbyte_dns.sh restrict allowed_names.txt
 ```
+
+**Everything on one machine.** The commands above can also be run on the
+Linux machine itself, with `--host <user>@localhost`. That needs three things
+there: this repository cloned and `uv` installed; the VM scripts copied to
+`~/elt-env/scripts/vm/` as above (`rsync` to `<user>@localhost` works); and
+SSH from the machine to itself without a password
+(`ssh-keygen -t ed25519`, then append `~/.ssh/id_ed25519.pub` to
+`~/.ssh/authorized_keys`, then `ssh <user>@localhost true` once to accept the
+host key). The grading credential then sits on the machine where the model's
+commands run, inside containers that cannot read the host's files; the
+two-machine set-up keeps it off that machine altogether.
 
 **A Snowflake account.** `scripts/snowflake/bootstrap.sh` prints SQL for the
 account's owner to run once; `scripts/snowflake/setup_account.py` does the

@@ -10,9 +10,8 @@
 # Safe to run again: the task's database and bucket are recreated.
 # Prints how long each step took.
 #
-# From the laptop:
-#   scp scripts/vm/start_sources.sh azureuser@<vm ip>:~/
-#   ssh azureuser@<vm ip> 'bash ~/start_sources.sh human_resources'
+# From the laptop, once scripts/vm/ has been copied to ~/elt-env/scripts/vm/ (README, "The real stack"):
+#   ssh azureuser@<vm ip> 'elt-env/scripts/vm/start_sources.sh human_resources'
 set -euo pipefail
 
 TASK="${1:-human_resources}"

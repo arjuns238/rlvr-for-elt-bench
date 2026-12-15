@@ -9,9 +9,8 @@
 # Safe to run again: steps that are already done are skipped.
 # Prints how long each step took, because timing the setup is part of the point.
 #
-# From the laptop:
-#   scp scripts/vm/install_base.sh azureuser@<vm ip>:~/
-#   ssh azureuser@<vm ip> 'bash ~/install_base.sh'
+# From the laptop, once scripts/vm/ has been copied to ~/elt-env/scripts/vm/ (README, "The real stack"):
+#   ssh azureuser@<vm ip> 'elt-env/scripts/vm/install_base.sh'
 set -euo pipefail
 
 step() {

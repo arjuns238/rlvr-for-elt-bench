@@ -69,10 +69,10 @@ Choices, and why:
 - **The benchmark's own numbers are logged next to the reward**, so a rollout
   the benchmark would count and this reward does not shows up as a difference.
 
-**Is all-or-nothing too coarse to train on?** It can be. In the twelve-step
-run on `youtube_analytics` (section 6), 32 rollouts were paid 0.67; half of
-them had 30 to 33 of the task's 37 data-model columns right and half had 16.
-Three rollouts with 19 columns right were paid 0.83, more than rollouts with
+**Is all-or-nothing too coarse to train on?** Maybe but there's no evidence to prove 
+that going more granular helps training. In the twelve-step run on `youtube_analytics`
+(section 6), 32 rollouts were paid 0.67; half of them had 30 to 33 of the task's 37 data-model 
+columns right and half had 16. Three rollouts with 19 columns right were paid 0.83, more than rollouts with
 33. On one data model no rollout was ever right, yet 15 had 17 of its 18
 columns right and 25 had not aggregated at all. A reward per column would
 have told these apart.
@@ -474,7 +474,10 @@ Measured on two training steps of four `human_resources` rollouts each
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
 | Final check (commit `ac9d648`): three tasks drawn at random from those not yet run (`cs_semester`, `linkedin`, `genes`), `Qwen4-35B-A3B`, `ppo`, 16 CPUs | six steps, each one group of four rollouts, each task twice. Rewards: `linkedin` 0.5, 1.0, 1.0, 0.5 then 1.0, 0.5, 1.0, 1.0; `genes` 1.0, 1.0, 0.5, 1.0 then 1.0, 1.0, 1.0, 0.5; `cs_semester` 0.83, 0.83, 1.0, 1.0 then 0.67, 0.83, 0.5, 1.0. All 24 rollouts graded, every table loaded through Airbyte in every one, all six groups had differing rewards, all six steps applied; 10 to 21 minutes a step, 97 minutes in all, $3.15 of Tinker; no source refused; nothing left behind. One rollout had five syncs fail, read the reason at the documented address, rewrote its destination and scored 1.0 |
-| After the warehouse plumbing and the grading of every ending (commit `156cab1`): the changed VM scripts on the real stack, no model | scripts on the VM identical to the commit by checksum; `setup_airbyte_connector.sh address snowflake` ran through; one do-nothing rollout of `address` (nine tables, one behind the API): set up in 21 s with the API connector published by the new publisher, reward 0.0, nothing left behind. No model rollout and no training step has run on this code: the final check above is of commit `ac9d648` |
+| After the warehouse plumbing and the grading of every ending (commit `156cab1`): the changed VM scripts on the real stack, no model | scripts on the VM identical to the commit by checksum; `setup_airbyte_connector.sh address snowflake` ran through; one do-nothing rollout of `address` (nine tables, one behind the API): set up in 21 s with the API connector published by the new publisher, reward 0.0, nothing left behind. No model rollout or training step has run on the real stack with this code: the final check above is of commit `ac9d648` |
+| The same code with a real model on Tinker, on stand-ins (no VM): the README's two commands, and a training step with the per-turn token limit set to 8 to force the cut-off ending | two training steps applied (rewards differed in both groups, 15,025 tokens trained on, under 2 cents); one model rollout ran 9 turns and was graded; in the forced run all four rollouts were ended by the cookbook at the token limit, all four were graded by the reward function (0.5, 0.5, 0.5, 1.0 from the stand-in), none below zero, and the step applied. Stand-in grades are not results |
+| The README followed from nothing: a fresh clone and a second, new VM (2026-12-15, 42 minutes of a 4-CPU VM, deleted afterwards) | three things failed as written and are fixed: the copy step needed a folder that did not exist yet, the VM scripts were not marked executable, and the scripts' own usage lines disagreed with the README. After that every step ran through. From the fresh clone against the new VM: do-nothing rollout of `human_resources` 0.0, the saved hand solution 1.0 (every table loaded through Airbyte, both models right), nothing left behind. The Snowflake account was the existing one; its set-up from nothing was not repeated |
+| Everything on one machine: the repository cloned on that VM, `--host azureuser@localhost` | do-nothing rollout 0.0 and the saved solution 1.0, nothing left behind |
 | A rollout reading why its own sync failed, and the log | on the real stack, a scripted rollout with a sync made to fail: reason and logs readable from inside the container (26 of 26 checks), the page's commands work as printed, other rollouts' jobs and the rest of the internal API refused, none of Airbyte's secrets in the records |
 
 **Does the model learn?** Not visibly, in what could be afforded. Twelve steps

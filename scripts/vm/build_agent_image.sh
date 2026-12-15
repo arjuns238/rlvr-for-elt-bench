@@ -15,9 +15,8 @@
 #
 # Prints how long each build took and the image sizes.
 #
-# From the laptop:
-#   scp scripts/vm/build_agent_image.sh azureuser@<vm ip>:~/
-#   ssh azureuser@<vm ip> 'bash ~/build_agent_image.sh'
+# From the laptop, once scripts/vm/ has been copied to ~/elt-env/scripts/vm/ (README, "The real stack"):
+#   ssh azureuser@<vm ip> 'elt-env/scripts/vm/build_agent_image.sh'
 set -euo pipefail
 
 BENCH_DIR="$HOME/ELT-Bench"

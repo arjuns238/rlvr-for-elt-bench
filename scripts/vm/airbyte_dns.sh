@@ -68,6 +68,7 @@ COREFILE
     } > "$NEW"
     apply "$NEW"
     echo "Airbyte's cluster can now look up only: $(grep -v -E '^\s*(#|$)' "$LIST" | sort -u | tr '\n' ' ')"
+    echo "(for about half a minute a name looked up just before can still be answered; \`$0 check <name>\` shows the state)"
     ;;
   open)
     [[ -f "$ORIGINAL" ]] || { echo "no saved original configuration; nothing to restore" >&2; exit 1; }

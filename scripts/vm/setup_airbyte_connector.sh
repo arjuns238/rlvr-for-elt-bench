@@ -22,9 +22,8 @@
 #
 # Prints the generated config for one task with every secret masked.
 #
-# From the laptop:
-#   scp scripts/vm/setup_airbyte_connector.sh azureuser@<vm ip>:~/
-#   ssh azureuser@<vm ip> 'bash ~/elt-env/scripts/vm/setup_airbyte_connector.sh human_resources'
+# From the laptop, once scripts/vm/ has been copied to ~/elt-env/scripts/vm/ (README, "The real stack"):
+#   ssh azureuser@<vm ip> 'elt-env/scripts/vm/setup_airbyte_connector.sh human_resources'
 set -euo pipefail
 
 TASK="${1:-human_resources}"

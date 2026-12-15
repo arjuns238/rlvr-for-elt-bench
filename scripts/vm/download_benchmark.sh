@@ -7,9 +7,8 @@
 # The three archive links are the ones in the benchmark's own setup/elt_setup.sh.
 # Safe to run again: finished downloads are kept.
 #
-# From the laptop:
-#   scp scripts/vm/download_benchmark.sh azureuser@<vm ip>:~/
-#   ssh azureuser@<vm ip> 'bash ~/download_benchmark.sh'
+# From the laptop, once scripts/vm/ has been copied to ~/elt-env/scripts/vm/ (README, "The real stack"):
+#   ssh azureuser@<vm ip> 'elt-env/scripts/vm/download_benchmark.sh'
 set -euo pipefail
 
 BENCH_REPO="https://github.com/uiuc-kang-lab/ELT-Bench"

@@ -24,9 +24,8 @@
 # Airbyte's docs say the install can take up to 30 minutes.
 # Safe to run again. Prints how long each step took and the memory in use at the end.
 #
-# From the laptop:
-#   scp scripts/vm/install_airbyte.sh azureuser@<vm ip>:~/
-#   ssh azureuser@<vm ip> 'bash ~/install_airbyte.sh'
+# From the laptop, once scripts/vm/ has been copied to ~/elt-env/scripts/vm/ (README, "The real stack"):
+#   ssh azureuser@<vm ip> 'elt-env/scripts/vm/install_airbyte.sh'
 set -euo pipefail
 
 ABCTL_VERSION="v0.29.0"
