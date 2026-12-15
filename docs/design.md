@@ -158,6 +158,7 @@ repository adds what is specific to ELT-Bench:
 | `elt_env/env.py` | One group of rollouts: sets each one up, gives it the shell tool, collects evidence and grades at the end, cleans up whatever happened. |
 | `elt_env/sandbox.py` | Runs commands in a rollout's container, locally or over SSH, with a time limit enforced inside the container. |
 | `elt_env/destination.py`, `snowflake.py` | What the environment needs from a warehouse, and Snowflake's answers. |
+| `elt_env/conformance.py`, `scripts/check_destination.py` | The checks every destination has to pass, and the command that runs them on a real account. |
 | `elt_env/airbyte.py` | Reads Airbyte's records and turns them into what the reward checks. |
 | `elt_env/dataset.py`, `scripts/train.py` | Batches of task groups for the cookbook's training loop. |
 | `scripts/vm/` | Everything that runs on the VM: installing Airbyte, loading sources, starting and removing a rollout, the guard and the gateway. |
@@ -186,7 +187,60 @@ What another warehouse has to add:
   The benchmark has a script for each warehouse, but a pin here means the
   script was read and run, and only Snowflake's has been;
 - **its own account set-up**, as `scripts/snowflake/` and
-  `scripts/vm/push_snowflake_credential.sh` are Snowflake's.
+  `scripts/vm/push_snowflake_credential.sh` are Snowflake's;
+- **a kit for the checks below**: how to sign in as a rollout, and one
+  statement for each thing a rollout must not be able to do to another's
+  space.
+
+**Checks every destination has to pass** (`elt_env/conformance.py`, run on a
+real account with `scripts/check_destination.py`). A new destination decides
+how rollouts are kept apart, and getting that wrong would let one rollout
+copy another's finished model. So the outcomes are checked, in the same way
+for every warehouse, and never how they are reached: a database, a schema or
+a catalog per rollout are all fine. A check is in the suite only if failing
+it means a rollout could be paid for what it did not do, could reach another
+rollout's data or the grading login, or would be graded wrongly or leave
+something behind.
+
+| What is checked | Needs the account |
+|---|---|
+| One rollout cannot read, copy, create in, change or drop another's table | yes |
+| It cannot see the other's space, take on its role or read its queries (each may be left out with a written reason, where a warehouse has no such thing) | yes |
+| A rollout can work in its own space: refusing everything is not isolation | yes |
+| After the attempts the owner's space is as it was, seen with the grading login | yes |
+| Both spaces are on the leftover list while they exist and off it once dropped; a dropped login no longer signs in; dropping twice is safe | yes |
+| A content check that cannot sign in gives no verdict; an empty space is not graded as loaded; a model that was not built is reported as not there | yes |
+| The addresses a rollout may reach are the warehouse's own names, never a wildcard | yes |
+| A rollout is handed its own login and nothing of the grading login | no |
+| Only an Airbyte load into the rollout's own space counts: not another rollout's, not a space with a longer or shorter name, not empty or deleted settings | no |
+
+Two things keep a pass from being empty. Every statement is first run by the
+owner of the space, where it has to work, so a refusal later is a refusal and
+not a typing mistake; the earlier Snowflake-only probe did not do this, and
+its query-history check could pass without having looked. And the tests run
+the suite against a small warehouse kept in memory with one flaw at a time,
+25 of them: each must fail exactly the checks it breaks.
+
+Two things keep it from being too hard. One statement per kind is enough, and
+only reading, copying, creating, changing and dropping cannot be left out.
+
+Snowflake passes all 43 checks on the real account (2026-12-15, 55 seconds,
+two temporary spaces made and dropped). With every rollout's role
+deliberately given to every login, 10 of them failed, as they should. The
+check on reading another rollout's queries was not among those ten: that
+weakening does not expose queries, so on the real account this check has only
+been shown to work for the owner, and that it can fail is shown in the tests
+alone. The two rows marked "no" also run in the tests for every listed
+destination. For Redshift or Databricks the suite is ready and has never been
+run. Unlike the probe it replaces, the suite starts the account's warehouse
+for a few small statements, because the owner has to run each one.
+
+What a pass does not show is that a destination is safe. It shows the things
+listed hold. A warehouse can have a way in that nobody listed. Two things
+known to be outside it: no rollout tries to take on the grading login's own
+role (the grading login is only looked for in what a rollout is handed), and
+a data model that cannot be read because the warehouse is unreachable is not
+brought about (only the table side of "could not grade" is).
 
 Everything else takes the warehouse's name and follows the benchmark's own
 naming for it: the task files (`elt-bench/<name>/`), the prompt wording, the
@@ -257,7 +311,7 @@ starts trying shows up in the training logs without being paid or fined for it.
 
 The probes can be run again: `scripts/probes/source_probe/` (inside a rollout,
 through `scripts/scripted_rollout.py`), `scripts/vm/cluster_reach.sh` (what
-Airbyte's cluster can reach) and `scripts/snowflake/probe_cross_rollout_access.py`.
+Airbyte's cluster can reach) and `scripts/check_destination.py` (the checks every destination has to pass, section 3).
 
 **Why a sync failed.** Airbyte's public API, the one the benchmark points its
 agent at, says that a job failed and nothing more. The reason and the log are
@@ -462,7 +516,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (433 on the laptop; on Linux at every push, where 426 run and the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (480 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |

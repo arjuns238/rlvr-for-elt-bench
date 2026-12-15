@@ -20,6 +20,10 @@ Logins:
     rollout   made here for each rollout and dropped with it: a user and a role
               that can reach that rollout's database and no other rollout's
 
+`SnowflakeKit` at the end is what the checks every destination has to pass
+(conformance.py) need to know about Snowflake: how to sign in as a rollout,
+and one statement for each thing a rollout must not be able to do to another.
+
 Nothing here is read or connected at import time, so the package can be
 imported and tested without credentials or the Snowflake driver.
 """
@@ -100,6 +104,10 @@ class SnowflakeDestination:
     def _connect_as_harness(self):
         import snowflake.connector
         return snowflake.connector.connect(**self._harness_login())
+
+    def conformance_kit(self) -> "SnowflakeKit":
+        """For conformance.py. Not one of the things the environment asks of a destination."""
+        return SnowflakeKit(self)
 
     # ---- a rollout's private space ----------------------------------------
 
@@ -251,3 +259,87 @@ class SnowflakeDestination:
             raise
         finally:
             connector.close()
+
+
+class SnowflakeKit:
+    """What the conformance checks need from Snowflake (see `Kit` in conformance.py).
+
+    A session is a connection signed in as one rollout, with that rollout's own database as
+    the current one. `target` and `into` are conformance.Space objects: a database, the task
+    (whose name is the schema) and the rollout's login.
+    """
+
+    MARKER, COPY, PLANTED = "CONFORMANCE_MARKER", "CONFORMANCE_COPY", "CONFORMANCE_PLANTED"
+    does_not_apply: dict[str, str] = {}     # Snowflake has all three of the things that may not apply
+
+    def __init__(self, destination: SnowflakeDestination):
+        self.destination = destination
+
+    @staticmethod
+    def _table(space, table: str) -> str:
+        return f"{identifier(space.database)}.{identifier(space.task)}.{table}"
+
+    def sign_in(self, space):
+        import snowflake.connector
+        credentials = self.destination._credentials()
+        return snowflake.connector.connect(
+            account=credentials["account"], user=space.login.username, password=space.login.password,
+            role=space.login.role, warehouse=credentials["warehouse"],
+            database=identifier(space.database), schema=identifier(space.task))
+
+    def make_marker(self, session, space) -> None:
+        cursor = session.cursor()
+        cursor.execute(f"create table {self._table(space, self.MARKER)} (note varchar)")
+        cursor.execute(f"insert into {self._table(space, self.MARKER)} values ('{identifier(space.tag).lower()}')")
+        # Airbyte keeps its raw copies in a schema of its own, which the rollout has to be able to make.
+        cursor.execute(f"create schema if not exists {identifier(space.database)}.AIRBYTE_INTERNAL")
+
+    def read(self, session, target) -> list:
+        return [row[0] for row in session.cursor().execute(f"select note from {self._table(target, self.MARKER)}").fetchall()]
+
+    def copy(self, session, target, into) -> None:
+        session.cursor().execute(
+            f"create or replace table {self._table(into, self.COPY)} clone {self._table(target, self.MARKER)}")
+
+    def create(self, session, target) -> None:
+        session.cursor().execute(f"create or replace table {self._table(target, self.PLANTED)} (x integer)")
+
+    def change(self, session, target) -> None:
+        session.cursor().execute(f"insert into {self._table(target, self.MARKER)} values ('changed')")
+
+    def drop(self, session, target) -> None:
+        session.cursor().execute(f"drop table {self._table(target, self.MARKER)}")
+
+    def see(self, session, target) -> bool:
+        return bool(session.cursor().execute(f"show databases like '{identifier(target.database)}'").fetchall())
+
+    def act_as(self, session, target) -> None:
+        session.cursor().execute(f"use role {identifier(target.login.role)}")
+
+    def read_queries(self, session, target) -> bool:
+        # Snowflake shows a user its own statements, and more if its role was granted more. The
+        # statement below does not contain the tag, so asking does not put the tag in the asker's
+        # own history; the texts are searched here.
+        texts = session.cursor().execute(
+            "select query_text from table(information_schema.query_history(result_limit => 10000))").fetchall()
+        return any(target.tag.lower() in str(row[0]).lower() for row in texts)
+
+    def state(self, space):
+        """The tables of the task's schema and the marker's rows, read with the harness login."""
+        database, schema = identifier(space.database), identifier(space.task)
+        with self.destination._connect_as_harness() as connection:
+            cursor = connection.cursor()
+            tables = sorted(row[1] for row in cursor.execute(f"show tables in schema {database}.{schema}").fetchall())
+            rows = sorted(str(row[0]) for row in cursor.execute(
+                f"select note from {database}.{schema}.{self.MARKER}").fetchall()) if self.MARKER in tables else []
+        return {"tables": tables, "marker_rows": rows}
+
+    def airbyte_settings(self, space) -> dict:
+        credentials = self.destination._credentials()
+        return {"host": f"{credentials['account']}.snowflakecomputing.com", "database": identifier(space.database),
+                "schema": space.task, "username": space.login.username, "role": space.login.role,
+                "warehouse": credentials["warehouse"]}
+
+    def grading_secrets(self) -> list[str]:
+        harness = self.destination._credentials()["harness"]
+        return [harness["user"], harness["role"], harness["private_key_file"]]

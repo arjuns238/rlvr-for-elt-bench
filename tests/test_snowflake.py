@@ -4,7 +4,7 @@ The real account is replaced by a connection that only records the statements
 it is sent, and the benchmark's content-check program by one that writes the
 file the real one writes. So these tests show what the destination asks
 Snowflake to do, not that Snowflake does it: that was checked on a real
-account with scripts/snowflake/probe_cross_rollout_access.py.
+account with scripts/check_destination.py (the checks every destination has to pass).
 
 The last section holds every destination to the list in destination.py, which
 is what lets the environment work with a warehouse it has never heard of.

@@ -10,7 +10,12 @@ snowflake.py. Another warehouse is:
   - the benchmark's content check for it, pinned in official.py after it has
     been read and run;
   - its own account set-up, as scripts/snowflake/ and
-    scripts/vm/push_snowflake_credential.sh are Snowflake's.
+    scripts/vm/push_snowflake_credential.sh are Snowflake's;
+  - a kit for the checks every destination has to pass (conformance.py): how
+    to sign in as a rollout, and one statement for each thing a rollout must
+    not be able to do to another's space. `scripts/check_destination.py` runs
+    those checks on the real account, and a destination should not be used
+    for rollouts before it passes them.
 
 Everything else takes the warehouse's name and follows the benchmark's own
 naming for it: the task files (elt-bench/<name>/), the input folders on the VM,

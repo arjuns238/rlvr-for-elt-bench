@@ -22,7 +22,7 @@ uv sync                         # uses Python 3.11 (.python-version), which uv d
 uv run pytest
 ```
 
-About 430 tests, a minute and a half. They need no account, no key and no network:
+About 480 tests, a minute and a half. They need no account, no key and no network:
 every test runs with outside connections refused. `.github/workflows/tests.yml`
 runs the same three commands on Linux at every push.
 
@@ -53,6 +53,7 @@ models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
 | `test_env.py` | one group's set-up, tool, grading and cleanup, including a run stopped half way |
 | `test_airbyte.py`, `test_gateway.py` | reading Airbyte's records; the gateway that keeps only declared sources and lets a rollout read the record and log of its own jobs; the page that documents this |
 | `test_snowflake.py` | what the Snowflake destination asks Snowflake to do, against a recording connection; that every destination has the same methods |
+| `test_conformance.py` | the checks every destination has to pass, run against a small warehouse kept in memory with one flaw at a time: each flaw must fail exactly the checks it breaks |
 | `test_destination.py` | every place outside the destination file that depends on the warehouse: the lookup by name, the task files a rollout is given (the real start script, run against a made-up home folder), the API connector's version, the content check |
 | `test_dataset.py`, `test_scripts.py` | the training batches; cutting a training run short; the evaluation summary; the timing breakdown |
 | `test_official.py`, `test_sandbox.py`, `test_dry_run_parity.py` | the benchmark's own code as used here; running commands; replay of a hand-solved task against the official grader |
@@ -245,6 +246,7 @@ warehouse like any other, and the cookbook's flat rewards are set to zero.
 | `elt_env/env.py` | One group of rollouts: set-up, the shell tool, grading, cleanup. |
 | `elt_env/sandbox.py` | Running commands in a rollout's container, over SSH. |
 | `elt_env/destination.py`, `elt_env/snowflake.py` | What a warehouse must provide and what adding one takes, and Snowflake's version. |
+| `elt_env/conformance.py` | The checks every destination has to pass; `scripts/check_destination.py` runs them on a real account. |
 | `elt_env/airbyte.py` | Reading Airbyte's records. |
 | `elt_env/dataset.py` | Batches of task groups for the cookbook's training loop. |
 | `elt_env/standins.py` | Stand-ins for the VM, warehouse and Airbyte, for tests. They work for every task and warehouse name. |
@@ -311,8 +313,9 @@ two-machine set-up keeps it off that machine altogether.
 account's owner to run once; `scripts/snowflake/setup_account.py` does the
 rest and writes `snowflake_credential.json`, which git ignores.
 `scripts/vm/push_snowflake_credential.sh` copies the part the benchmark's own
-set-up scripts expect to the VM. `scripts/snowflake/probe_cross_rollout_access.py`
-checks that one rollout cannot reach another's database.
+set-up scripts expect to the VM. `scripts/check_destination.py --destination snowflake`
+checks that one rollout cannot reach another's database, with the other checks
+every destination has to pass (it makes and drops two temporary rollout spaces).
 
 **A Tinker API key**, as `TINKER_API_KEY` in `.env` (see `.env.example`).
 
@@ -338,8 +341,13 @@ took 14 minutes on 4 CPUs.
   the ground truth all follow that name by the benchmark's own naming. Another warehouse adds one
   file implementing `elt_env/destination.py`, one line in `make_destination`
   there, the benchmark's content check for it pinned in `elt_env/official.py`,
-  and its own account set-up scripts (the top of `elt_env/destination.py`
-  lists these). The benchmark has every task for Redshift and Databricks too;
+  its own account set-up scripts, and a small kit for the checks every
+  destination has to pass (the top of `elt_env/destination.py` lists these).
+  `scripts/check_destination.py --destination <name>` runs those checks on
+  the real account: that one rollout cannot read, copy or change another's
+  tables, that a rollout is handed nothing of the grading login, that an
+  empty space is not graded as loaded, and that nothing is left behind.
+  Snowflake passes all 43. The benchmark has every task for Redshift and Databricks too;
   the tests run the environment under both names with a stand-in destination
   and check each place the name is used (`tests/test_destination.py`). No
   real Redshift or Databricks destination has been written, so no rollout has
