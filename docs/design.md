@@ -96,7 +96,7 @@ where full success almost never happens, because otherwise there is nothing
 to learn from; it adds nothing, or costs a little, where full success is
 already common; counting checks equally lets the easy ones dominate; and
 credit for resemblance, as opposed to verified checks, gets gamed. This
-benchmark has both cases at once: of the six tasks run, this model solves two
+benchmark has both cases at once: of the first six tasks run, this model solves two
 every time and one data model never.
 
 The reward is left all-or-nothing, for three reasons. It is the benchmark's
@@ -268,8 +268,14 @@ none of the values in Airbyte's own Kubernetes secrets (its admin password,
 its signing keys) appear in the records of three failed jobs, and neither do
 the words "password" or "token". The login of Airbyte's own database is its
 published default, the word "airbyte", which is in every log line as part of
-names; a rollout cannot reach that database. No record of a succeeded job was
-searched.
+names; a rollout cannot reach that database. The records of two succeeded
+jobs, about 220 thousand characters each, gave the same result.
+
+In the final check (section 6) a model rollout used this for the first time.
+All five syncs of one `linkedin` rollout failed when the destination was
+checked. It asked `jobs/get_without_logs` for each of the five, changed its
+destination, synced again and scored 1.0. No other rollout of that run had a
+failed sync.
 
 The two rollouts of the training run that had syncs fail could both have been
 put right by this. Airbyte's records of their jobs were still there: one had
@@ -392,7 +398,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (384). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (384), also on Linux at every push. Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |
@@ -403,6 +409,7 @@ Measured on two training steps of four `human_resources` rollouts each
 | Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
+| Final check on the code as it is: three tasks drawn at random from those not yet run (`cs_semester`, `linkedin`, `genes`), `Qwen4-35B-A3B`, `ppo`, 16 CPUs | six steps, each one group of four rollouts, each task twice. Rewards: `linkedin` 0.5, 1.0, 1.0, 0.5 then 1.0, 0.5, 1.0, 1.0; `genes` 1.0, 1.0, 0.5, 1.0 then 1.0, 1.0, 1.0, 0.5; `cs_semester` 0.83, 0.83, 1.0, 1.0 then 0.67, 0.83, 0.5, 1.0. All 24 rollouts graded, every table loaded through Airbyte in every one, all six groups had differing rewards, all six steps applied; 10 to 21 minutes a step, 97 minutes in all, $3.15 of Tinker; no source refused; nothing left behind. One rollout had five syncs fail, read the reason at the documented address, corrected its destination and scored 1.0 |
 | A rollout reading why its own sync failed, and the log | on the real stack, a scripted rollout with a sync made to fail: reason and logs readable from inside the container (26 of 26 checks), the page's commands work as printed, other rollouts' jobs and the rest of the internal API refused, none of Airbyte's secrets in the records |
 
 **Does the model learn?** Not visibly, in what could be afforded. Twelve steps
@@ -419,7 +426,7 @@ none of 57 graded rollouts, which caps the task at 0.83, another was right in
 53, and nearly all the difference between rollouts came from the third (right
 in 13). And 48 rollouts is very little: the cookbook's simplest example trains
 on about 2,000 a step. A data model, or a column, that every rollout misses
-came up on two of the six tasks run (`youtube_analytics` and `amplitude`; the
+came up on two of the first six tasks run (`youtube_analytics` and `amplitude`; the
 one rollout of `address` also missed two columns). Such a task gives the
 optimizer nothing until some rollout gets it right.
 
@@ -480,7 +487,7 @@ step, and the same command with saved weights for an "after".
 
 **Where the training signal is.** Rewards are compared within a group of
 rollouts of one task, so a task teaches something only when its rollouts end
-differently. For this model that is rare on small tasks. Of the six tasks run,
+differently. For this model that is rare on small tasks. Of the first six tasks run,
 two were solved by every rollout, one was missed in exactly the same way by
 every rollout (`amplitude`: the same two columns, which points at how the
 description is read, or at the ground truth, and not at chance), one was
@@ -490,13 +497,24 @@ which of the three data models they got right). So a training set has to be
 chosen by measurement: tasks at the edge of what the model can do, found with
 a baseline like this one, and groups large enough for a different outcome to
 show up. A finer reward would not have changed that: the `amplitude` rollouts
-agree column for column.
+agree column for column. The three tasks of the final check, drawn at random,
+turned out to be of the useful kind: in all six of their groups the rewards
+differed (15 rollouts at 1.0, the rest between 0.5 and 0.83), with every table
+loaded each time and the differences in the data models.
 
-The side-by-side check and the baseline ran on the code as it is; the other
-real-stack rows were run before a group's rollouts were set up and removed
-side by side (section 5).
+The final check ran on the code as it is. The side-by-side check, the
+baseline and the twelve training steps ran before a rollout could read its
+failed jobs; the other real-stack rows were run before a group's rollouts were
+set up and removed side by side (section 5).
 
-Six of the 100 tasks have been run on the real stack. The other 94 use the
+Nine of the 100 tasks have been run on the real stack. The last three
+(`cs_semester`, `linkedin`, `genes`) were drawn at random from those not yet
+run, as a final check of the code as it is, and needed no change to anything:
+their data was loaded, the list of names Airbyte may look up was rebuilt, and
+they ran. In that run 15 of 24 rollouts scored 1.0 and every group had
+differing rewards, so for this model these three tasks sit where training has
+something to compare, unlike the two the model always solves and the one it
+never can. The other 91 use the
 same five kinds of source, all of which the Airbyte check has been verified
 for, and all 100 run end to end on the simulated stack, which exercises what
 is read from each task's files: its tables, where each must come from, its
