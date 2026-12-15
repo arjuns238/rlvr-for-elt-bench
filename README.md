@@ -263,6 +263,12 @@ a rollout cannot start without them:
 rsync -az scripts/vm/ azureuser@<vm address>:elt-env/scripts/vm/
 ```
 
+`vm.sh create` opens SSH to the address you create it from and to nothing
+else. If SSH to the VM later times out, your address has changed:
+`scripts/azure/vm.sh allow-ssh` points the rule at the current one. Any other
+Linux machine you can reach over SSH works as well; nothing here depends on
+Azure or on the user name `azureuser`, which is only what `vm.sh` creates.
+
 Then on the VM, from `~/elt-env`, in this order:
 
 ```bash
