@@ -272,10 +272,19 @@ names; a rollout cannot reach that database. The records of two succeeded
 jobs, about 220 thousand characters each, gave the same result.
 
 In the final check (section 6) a model rollout used this for the first time.
-All five syncs of one `linkedin` rollout failed when the destination was
-checked. It asked `jobs/get_without_logs` for each of the five, changed its
-configuration, synced again (five more jobs, all succeeded) and scored 1.0. No other rollout of that run had a
-failed sync.
+All 24 rollouts of that run saw the page's name when they listed the
+documentation folder, and four opened it. One of those four, a `linkedin`
+rollout, had read the page near its start; later all five of its syncs failed
+when the destination was checked. Its next command asked
+`jobs/get_without_logs` for the five jobs, the one after that rewrote its
+destination, and then it synced again (five more jobs, all succeeded) and
+scored 1.0. No other rollout of that run had a failed sync.
+
+One thing in that run looks like a fault of the environment and is not: in
+four rollouts the benchmark's own status script (`check_job_status.py`)
+stopped with an error once. The model had given it the whole address
+(`http://host:port/api/public/v1/`) where the script wants host and port only
+and adds the rest itself. Each rollout corrected the call and went on.
 
 The two rollouts of the training run that had syncs fail could both have been
 put right by this. Airbyte's records of their jobs were still there: one had
@@ -409,7 +418,7 @@ Measured on two training steps of four `human_resources` rollouts each
 | Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
-| Final check on the code as it is: three tasks drawn at random from those not yet run (`cs_semester`, `linkedin`, `genes`), `Qwen4-35B-A3B`, `ppo`, 16 CPUs | six steps, each one group of four rollouts, each task twice. Rewards: `linkedin` 0.5, 1.0, 1.0, 0.5 then 1.0, 0.5, 1.0, 1.0; `genes` 1.0, 1.0, 0.5, 1.0 then 1.0, 1.0, 1.0, 0.5; `cs_semester` 0.83, 0.83, 1.0, 1.0 then 0.67, 0.83, 0.5, 1.0. All 24 rollouts graded, every table loaded through Airbyte in every one, all six groups had differing rewards, all six steps applied; 10 to 21 minutes a step, 97 minutes in all, $3.15 of Tinker; no source refused; nothing left behind. One rollout had five syncs fail, read the reason at the documented address, corrected its configuration and scored 1.0 |
+| Final check on the code as it is: three tasks drawn at random from those not yet run (`cs_semester`, `linkedin`, `genes`), `Qwen4-35B-A3B`, `ppo`, 16 CPUs | six steps, each one group of four rollouts, each task twice. Rewards: `linkedin` 0.5, 1.0, 1.0, 0.5 then 1.0, 0.5, 1.0, 1.0; `genes` 1.0, 1.0, 0.5, 1.0 then 1.0, 1.0, 1.0, 0.5; `cs_semester` 0.83, 0.83, 1.0, 1.0 then 0.67, 0.83, 0.5, 1.0. All 24 rollouts graded, every table loaded through Airbyte in every one, all six groups had differing rewards, all six steps applied; 10 to 21 minutes a step, 97 minutes in all, $3.15 of Tinker; no source refused; nothing left behind. One rollout had five syncs fail, read the reason at the documented address, rewrote its destination and scored 1.0 |
 | A rollout reading why its own sync failed, and the log | on the real stack, a scripted rollout with a sync made to fail: reason and logs readable from inside the container (26 of 26 checks), the page's commands work as printed, other rollouts' jobs and the rest of the internal API refused, none of Airbyte's secrets in the records |
 
 **Does the model learn?** Not visibly, in what could be afforded. Twelve steps
@@ -499,7 +508,7 @@ a baseline like this one, and groups large enough for a different outcome to
 show up. A finer reward would not have changed that: the `amplitude` rollouts
 agree column for column. The three tasks of the final check, drawn at random,
 turned out to be of the useful kind: in all six of their groups the rewards
-differed (15 rollouts at 1.0, the rest between 0.5 and 0.83), with every table
+differed (14 rollouts at 1.0, the rest between 0.5 and 0.83), with every table
 loaded each time and the differences in the data models.
 
 The final check ran on the code as it is. The side-by-side check, the
@@ -511,7 +520,7 @@ Nine of the 100 tasks have been run on the real stack. The last three
 (`cs_semester`, `linkedin`, `genes`) were drawn at random from those not yet
 run, as a final check of the code as it is, and needed no change to anything:
 their data was loaded, the list of names Airbyte may look up was rebuilt, and
-they ran. In that run 15 of 24 rollouts scored 1.0 and every group had
+they ran. In that run 14 of 24 rollouts scored 1.0 and every group had
 differing rewards, so for this model these three tasks sit where training has
 something to compare, unlike the two the model always solves and the one it
 never can. The other 91 use the
