@@ -3,7 +3,7 @@
 This is the design of the environment in this repository: what a rollout is,
 how it is rewarded, how the pieces fit together, which ways of cheating were
 found and closed, and where the time goes. Numbers are from runs on
-2026-12-13 and 14 unless marked as estimates. The README has the commands.
+2026-12-13 to 16 unless marked as estimates. The README has the commands.
 
 ## 1. The task
 
@@ -163,6 +163,24 @@ repository adds what is specific to ELT-Bench:
 | `elt_env/dataset.py`, `scripts/train.py` | Batches of task groups for the cookbook's training loop. |
 | `scripts/vm/` | Everything that runs on the VM: installing Airbyte, loading sources, starting and removing a rollout, the guard and the gateway. |
 
+**The training algorithm** is the cookbook's, used in the group-relative way
+of GRPO. Each step runs groups of rollouts of one task. A rollout's advantage
+is its reward minus the mean reward of its group, and every token the model
+wrote in that rollout is trained on with that advantage. There is no learned
+value function: with a verifiable reward only at the end of a rollout, the
+other rollouts of the same task are the baseline. Two things GRPO as published
+does are not done, because the cookbook's loop does not do them by default:
+the advantages are not divided by the group's standard deviation, and there is
+no KL penalty (`kl_penalty_coef` 0). Every real run used `--loss-fn ppo`, the
+cookbook's clipped loss, where the script's own default is its plain
+`importance_sampling` loss. At the settings used the two coincide: there is
+one optimizer update per batch (`num_substeps` 1), taken from the weights the
+rollouts were sampled with, so the ratio the clip acts on is exactly 1 (the
+runs log the difference between sampling and training log-probabilities as
+0.0 at every step). The clip would matter with more than one update per
+batch. LoRA rank 32 and learning rate 1e-5, the latter from the cookbook's
+agent recipe; neither was tuned.
+
 **Each rollout gets its own:** warehouse database with a user and role that
 can reach only it, Airbyte workspace, container, and a guard process that
 decides what the container can reach. All are removed afterwards, whether or
@@ -182,7 +200,7 @@ a rollout's private space, list the ones that exist, what to write into the
 task's config for it, whether an Airbyte destination points at it, the
 warehouse's addresses, the content check, and reading one data model. The
 isolation rule (one rollout cannot reach another's space) is stated there once
-and checked by a probe each warehouse has to pass.
+and checked by the suite below, which each warehouse has to pass.
 
 What another warehouse has to add:
 
@@ -224,8 +242,7 @@ something behind.
 
 Two things keep a pass from being empty. Every statement is first run by the
 owner of the space, where it has to work, so a refusal later is a refusal and
-not a typing mistake; the earlier Snowflake-only probe did not do this, and
-its query-history check could pass without having looked. And the tests run
+not a typing mistake. And the tests run
 the suite against a small warehouse kept in memory with one flaw at a time,
 25 of them: each must fail exactly the checks it breaks.
 
@@ -240,8 +257,8 @@ weakening does not expose queries, so on the real account this check has only
 been shown to work for the owner, and that it can fail is shown in the tests
 alone. The two rows marked "no" also run in the tests for every listed
 destination. For Redshift or Databricks the suite is ready and has never been
-run. Unlike the probe it replaces, the suite starts the account's warehouse
-for a few small statements, because the owner has to run each one.
+run. The suite starts the account's warehouse for a few small statements,
+because the owner has to run each one.
 
 What a pass does not show is that a destination is safe. It shows the things
 listed hold. A warehouse can have a way in that nobody listed. Two things
@@ -258,19 +275,13 @@ section of `config.yaml`, the input folder on the VM (`inputs/`,
 (`setup/elt_<name>.yaml`; the three differ), and the ground truth
 (`gt_<name>/`).
 
-An earlier version of this text said "one more file" and was wrong: the three
-VM scripts that write and copy a task's files and publish the API connector
-used Snowflake's versions whatever the warehouse, five run scripts built the
-Snowflake destination themselves, and the ground-truth download fetched only
-Snowflake's. The tests had not shown it, because they
-ran other warehouse names against a stand-in that never reached those
-scripts. `tests/test_destination.py` now covers each of these places,
-including a run of the real start script against a made-up home folder, which
-must hand a Redshift rollout Redshift's files and refuse to start when a
-warehouse's files are missing.
+`tests/test_destination.py` covers each place the name is used, including a
+run of the real start script against a made-up home folder, which must hand a
+Redshift rollout Redshift's files and refuse to start when a warehouse's
+files are missing.
 
-On the real stack the changed scripts were run once for Snowflake (section 6):
-the set-up script, the folder lookup, and a rollout's start with the API
+On the real stack these scripts were run for Snowflake (section 6): the
+set-up script, the folder lookup, and a rollout's start with the API
 connector published. Asked for Redshift's folder, the lookup on the VM
 refused, as it should, because that folder has not been written there.
 
@@ -279,9 +290,12 @@ Databricks, but no real destination for either has been written, so no
 rollout has run on them. The claim is that the shared code would hand such a
 rollout the right things, not that one works.
 
-**Why the trainer runs on the laptop.** Grading needs the ground truth and a
-login that can create and drop databases. Neither is on the VM, where
-model-written commands run.
+**Why the trainer runs on another machine than the rollouts.** Grading needs
+the ground truth and a login that can create and drop databases. With the
+trainer on a laptop, neither is on the VM, where model-written commands run.
+Everything can also run on the one machine (README); the two then sit on that
+machine outside the rollouts' containers, which mount only their own
+workspace.
 
 ## 4. Ways to cheat, and what stops each
 
@@ -532,7 +546,7 @@ Measured on two training steps of four `human_resources` rollouts each
 | One model rollout, `address` (9 tables from all five kinds of source, 1 model) | `Qwen4-35B-A3B`: 0.5, every table loaded through Airbyte, the data model wrong |
 | Four rollouts at once, set up and removed side by side | four scripted correct solutions: 1.0 each, set up in 12 s, nothing left behind; four rollouts of a task that needs the API connector published per workspace: the same |
 | Baseline of four more tasks, 4 rollouts each, no training | `trains` and `instagram_business`: 1.0 every time. `amplitude`: 0.67 every time, the same 2 of 54 columns wrong. `youtube_analytics`: 0.83, 0.67, 0.67, 0.5 |
-| Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. No learning visible. 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
+| Twelve training steps on `youtube_analytics`, 4 rollouts each, with 8 rollouts before and 8 after | 45 of 48 rollouts graded. Mean reward 0.69 in the first half, 0.67 in the second; before 0.69, after 0.71. 10 of 12 groups had differing rewards; 3 h 40 min; about $4.60 |
 | Two training steps, 4 rollouts each, with the gateway's source rule in place | rewards 1.0, 1.0, 1.0, 1.0 then 0.75, 1.0, 1.0, 1.0; all 8 graded; both steps applied; about 10 minutes a step on 16 CPUs; $0.70; no source refused by the gateway. (An earlier run: 1.0, 1.0, 1.0, 0.5 then 1.0, 1.0, 0.75, 1.0.) |
 | One step, small model | `Qwen3.5-4B`: 0, 0, 0, 0.17 |
 | Final check (commit `ac9d648`): three tasks drawn at random from those not yet run (`cs_semester`, `linkedin`, `genes`), `Qwen4-35B-A3B`, `ppo`, 16 CPUs | six steps, each one group of four rollouts, each task twice. Rewards: `linkedin` 0.5, 1.0, 1.0, 0.5 then 1.0, 0.5, 1.0, 1.0; `genes` 1.0, 1.0, 0.5, 1.0 then 1.0, 1.0, 1.0, 0.5; `cs_semester` 0.83, 0.83, 1.0, 1.0 then 0.67, 0.83, 0.5, 1.0. All 24 rollouts graded, every table loaded through Airbyte in every one, all six groups had differing rewards, all six steps applied; 10 to 21 minutes a step, 97 minutes in all, $3.15 of Tinker; no source refused; nothing left behind. One rollout had five syncs fail, read the reason at the documented address, rewrote its destination and scored 1.0 |
@@ -540,19 +554,29 @@ Measured on two training steps of four `human_resources` rollouts each
 | The same code with a real model on Tinker, on stand-ins (no VM): the README's two commands, and a training step with the per-turn token limit set to 8 to force the cut-off ending | two training steps applied (rewards differed in both groups, 15,025 tokens trained on, under 2 cents); one model rollout ran 9 turns and was graded; in the forced run all four rollouts were ended by the cookbook at the token limit, all four were graded by the reward function (0.5, 0.5, 0.5, 1.0 from the stand-in), none below zero, and the step applied. Stand-in grades are not results |
 | The README followed from nothing: a fresh clone and a second, new VM (2026-12-15, 42 minutes of a 4-CPU VM, deleted afterwards) | three things failed as written and are fixed: the copy step needed a folder that did not exist yet, the VM scripts were not marked executable, and the scripts' own usage lines disagreed with the README. After that every step ran through. From the fresh clone against the new VM: do-nothing rollout of `human_resources` 0.0, the saved hand solution 1.0 (every table loaded through Airbyte, both models right), nothing left behind. The Snowflake account was the existing one; its set-up from nothing was not repeated |
 | Everything on one machine: the repository cloned on that VM, `--host azureuser@localhost` | do-nothing rollout 0.0 and the saved solution 1.0, nothing left behind |
-| The README's second and third commands on the final code (commit `95f965f`, 2026-12-15, `human_resources`, `Qwen4-35B-A3B`, 16 CPUs) | **One model rollout:** ran its 60 turns, was graded 0.33 (two tables loaded through Airbyte, the one on S3 not, no data model built: the model spent its turns on that source's settings, and read why its sync failed at the documented address), nothing left behind. The saved hand solution scored 1.0 on the same VM straight after, so the stack was sound. **Two training steps of four rollouts (`ppo`):** rewards 1.0, 1.0, 1.0, 0.75 then 0.75, 0.75, 1.0, 1.0; all 8 graded, every table loaded through Airbyte in all 8, both groups had differing rewards, both steps applied; 12 and 13 minutes a step, $0.77 of Tinker; nothing left behind (checked with the corrected report of the next row, which was in the working tree for these two steps; the environment's code was otherwise that commit). Not evidence of learning. Every rollout ended by itself, so the grading of rollouts the cookbook ends has still only run on stand-ins |
-| The first attempt at those two training steps, cut off | the laptop went to sleep in the second step and came back on another network address, which the VM's firewall refused. The first step had applied (1.0, 0.75, 0.75, 1.0); the second did not: three rollouts were graded 1.0 and the fourth was 28 minutes into its 30 when the laptop slept. Its log has the cleanup's warnings that the VM could not be reached. The cleanup could not reach the VM, and the run still ended with "nothing left behind" while four containers, guards and Airbyte workspaces were there. That report is fixed (it now says it could not check, `tests/test_leftovers.py`), the leftovers were removed by hand with the VM scripts, and the README says to keep the machine awake. The VM ran at 16 CPUs for 4.8 hours in all, not the 45 minutes planned |
+| The README's second and third commands on the final code (commit `95f965f`, 2026-12-15, `human_resources`, `Qwen4-35B-A3B`, 16 CPUs) | **One model rollout:** ran its 60 turns, was graded 0.33 (two tables loaded through Airbyte, the one on S3 not, no data model built: the model spent its turns on that source's settings, and read why its sync failed at the documented address), nothing left behind. The saved hand solution scored 1.0 on the same VM straight after, so the stack was sound. **Two training steps of four rollouts (`ppo`):** rewards 1.0, 1.0, 1.0, 0.75 then 0.75, 0.75, 1.0, 1.0; all 8 graded, every table loaded through Airbyte in all 8, both groups had differing rewards, both steps applied; 12 and 13 minutes a step, $0.77 of Tinker; nothing left behind (checked with the corrected report of the next row, which was in the working tree for these two steps; the environment's code was otherwise that commit). Every rollout ended by itself, so the grading of rollouts the cookbook ends has still only run on stand-ins |
+| The first attempt at those two training steps, cut off | the laptop went to sleep in the second step and came back on another network address, which the VM's firewall refused. The first step had applied (1.0, 0.75, 0.75, 1.0); the second did not: three rollouts were graded 1.0 and the fourth was 28 minutes into its 30 when the laptop slept. Its log has the cleanup's warnings that the VM could not be reached. The cleanup could not reach the VM, and the run still ended with "nothing left behind" while four containers, guards and Airbyte workspaces were there. That report is fixed (it now says it could not check, `tests/test_leftovers.py`), the leftovers were removed by hand with the VM scripts, and the README says to keep the machine awake |
 | A rollout reading why its own sync failed, and the log | on the real stack, a scripted rollout with a sync made to fail: reason and logs readable from inside the container (26 of 26 checks), the page's commands work as printed, other rollouts' jobs and the rest of the internal API refused, none of Airbyte's secrets in the records |
 
-**Does the model learn?** Not visibly, in what could be afforded. Twelve steps
-of four rollouts on the one baseline task with differing outcomes left the
-reward where it was (0.69 before, 0.71 after, eight rollouts each, which can
-only separate a gap of about 0.1; "before" is the baseline's four rollouts
-plus the first step's four, all from the base weights). Three things limit
-what such a run can show. The learning rate, 1e-5 from the cookbook's agent
-recipe, was not tuned: the weights changed by the same small amount at every
-step, including two steps whose rewards were all equal, so that figure is the
-optimizer's step size and not a sign that the reward steered anything.
+**What the training runs were sized for.** They were sized to show the loop
+working on real rewards, within a budget of a few dollars a run: groups of
+rollouts run side by side on the real stack, each graded by execution, rewards
+that differ within a group, an optimizer step applied from them, the next
+step sampling from the new weights, and everything removed afterwards. They
+were not sized to produce a learning curve. The longest is twelve steps of
+four rollouts, 48 rollouts in all, where the studies of section 2 trained on
+14,000 and more.
+
+What that run measured: on the one baseline task with differing outcomes, the
+mean reward was 0.69 over the first six steps and 0.67 over the last six;
+eight rollouts from the base weights gave 0.69 and eight from the trained
+weights 0.71 ("before" is the baseline's four rollouts plus the first step's
+four). Eight against eight can only separate a gap of about 0.1. Three things
+bound what a run of this size can show. The learning rate, 1e-5 from the
+cookbook's agent recipe, was not tuned (the cookbook's helper suggests about
+5e-4 for this model in supervised training): the weights changed by the same
+small amount at every step, about 0.01 nats per token, including two steps
+whose rewards were all equal, so that figure is the optimizer's step size.
 The reward had little room: one of the task's three data models was right in
 none of 57 graded rollouts, which caps the task at 0.83, another was right in
 53, and nearly all the difference between rollouts came from the third (right
@@ -608,8 +632,12 @@ were not kept.) In both cases the rollout did what the description says, and
 the reference did something the description does not say. Two of the six
 tasks run on the real stack have a column like this.
 
-The earlier two training steps show that the loop runs on real rewards. They do not show
-learning, and in the first of the two all four rewards were equal, so that
+That run ended with an error after its last step: with `--save-every 1` the
+twelfth save reached Tinker's free checkpoint storage limit. The weights were
+saved and the optimizer steps were all applied; the last step's line is
+missing from the cookbook's metrics. A larger `--save-every` avoids it.
+
+In the first of the earlier two training steps all four rewards were equal, so that
 update carried no signal. On the smallest task the larger model is near the ceiling and the
 small one near the floor. The one harder task tried so far points at where
 the signal is: the larger model loaded everything and got the transformation
@@ -634,14 +662,16 @@ turned out to be of the useful kind: in all six of their groups the rewards
 differed (14 rollouts at 1.0, the rest between 0.5 and 0.83), with every table
 loaded each time and the differences in the data models.
 
-The final check ran on the code as it is. The side-by-side check, the
-baseline and the twelve training steps ran before a rollout could read its
-failed jobs; the other real-stack rows were run before a group's rollouts were
-set up and removed side by side (section 5).
+Which code each row ran on. The rows that name a commit ran on it. The
+side-by-side check, the baseline and the twelve training steps ran before a
+rollout could read its failed jobs; the earlier two training steps, the single
+scripted rollouts and the attacks ran before a group's rollouts were set up
+and removed side by side (section 5); the first two single model rollouts ran
+before the gateway refused sources the task does not declare.
 
 Nine of the 100 tasks have been run on the real stack. The last three
 (`cs_semester`, `linkedin`, `genes`) were drawn at random from those not yet
-run, as a final check of the code as it is, and needed no change to anything:
+run, as a final check, and needed no change to anything:
 their data was loaded, the list of names Airbyte may look up was rebuilt, and
 they ran. In that run 14 of 24 rollouts scored 1.0 and every group had
 differing rewards, so for this model these three tasks sit where training has

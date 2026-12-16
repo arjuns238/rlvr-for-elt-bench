@@ -376,3 +376,32 @@ def test_a_group_with_equal_rewards_gives_the_optimizer_nothing(tmp_path, monkey
     assert advantages[0].tolist() == [0.0, 0.0, 0.0]
     data, _ = assemble_training_data([run.group], advantages)
     assert all(float(datum.loss_fn_inputs["advantages"].to_torch().abs().sum()) == 0.0 for datum in data)
+
+
+# ---------------------------------------------------------------------------
+# The example in the README
+# ---------------------------------------------------------------------------
+
+def readme_example() -> str:
+    """The Python block under "The environment from your own code" in the README."""
+    from pathlib import Path
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text()
+    section = readme.split("### The environment from your own code, without credentials", 1)[1]
+    return section.split("```python\n", 1)[1].split("```", 1)[0]
+
+
+def test_the_readmes_example_runs_as_printed_and_prints_the_reward_it_says(capsys):
+    """Nothing is replaced here: the example builds the environment the way an outside test would,
+    with the model's real prompt format, no key and (as for every test) outside connections refused."""
+    exec(compile(readme_example(), "README example", "exec"), {"__name__": "__main__"})
+    assert capsys.readouterr().out.strip() == "1.0"
+
+
+@pytest.mark.parametrize("change, reward", [("destination.models_built = False", "0.5"),
+                                            ("destination.models_built = destination.tables_loaded = False", "0.0")])
+def test_the_readmes_example_gives_the_other_rewards_it_mentions(change, reward, capsys):
+    example = readme_example()
+    line = "    destination = StandInDestination()"
+    assert example.count(line) == 1
+    exec(compile(example.replace(line, line + "\n    " + change, 1), "README example", "exec"), {"__name__": "__main__"})
+    assert capsys.readouterr().out.strip() == reward
