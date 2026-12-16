@@ -178,7 +178,7 @@ def test_only_the_addresses_sql_clients_need_are_allowed(snowflake):
 
 # As a new account had it on 2026-12-16: what a rollout must not have, and what does no harm.
 NOT_FOR_A_ROLLOUT = [("USE AI FUNCTIONS", "ACCOUNT", "A"), ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.CORTEX_USER"),
-                     ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.COPILOT_USER"), ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.ML_USER"),
+                     ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.COPILOT_USER"),
                      ("USAGE", "AI_GATEWAY", "SNOWFLAKE"), ("EXECUTE AGENT TASK", "ACCOUNT", "A"),
                      ("USAGE", "ROLE", "SNOWFLAKE_LEARNING_ROLE"), ("USAGE", "COMPUTE_POOL", "SYSTEM_COMPUTE_POOL_CPU"),
                      ("USAGE", "COMPUTE_POOL", "SYSTEM_COMPUTE_POOL_GPU"), ("BIND SERVICE ENDPOINT", "ACCOUNT", "A"),
@@ -187,6 +187,7 @@ NOT_FOR_A_ROLLOUT = [("USE AI FUNCTIONS", "ACCOUNT", "A"), ("USAGE", "DATABASE_R
                      ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.ANACONDA_REPOSITORY_USER")]
 HARMLESS = [("USAGE", "DATABASE", "SNOWFLAKE_SAMPLE_DATA"), ("SELECT", "TABLE", "SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.ORDERS"),
             ("USAGE", "APPLICATION_ROLE", "SNOWFLAKE.PUBLIC"), ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.CORE_VIEWER"),
+            ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.ML_USER"),        # forecasting on own data; cannot be taken back
             ("VIEW LINEAGE", "ACCOUNT", "A"), ("MANAGE ACCESS ON CHART ARTIFACTS", "ACCOUNT", "A")]
 
 

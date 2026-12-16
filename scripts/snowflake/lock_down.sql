@@ -12,6 +12,9 @@
 -- and the last four let Snowflake read from or write to outside storage only through a
 -- connection the account owner has made. Loading by Airbyte and dbt uses none of this.
 --
+-- One role stays, because Snowflake does not let anybody take it back: ML_USER, for forecasting
+-- and classification on a login's own data. It reaches nothing shared and nothing outside.
+--
 -- It affects every login on the account except the owner's own roles, so use an account made
 -- for this. Each line can be undone: `grant ... to role public`, or `alter account unset ...`.
 -- A line that does not apply to an account is reported at the end and does not stop the rest.
@@ -23,7 +26,6 @@ declare
     'revoke use ai functions on account from role public',
     'revoke database role snowflake.cortex_user from role public',
     'revoke database role snowflake.copilot_user from role public',
-    'revoke database role snowflake.ml_user from role public',
     'revoke usage on ai gateway snowflake from role public',
     'revoke execute agent task on account from role public',
     'revoke role snowflake_learning_role from role public',

@@ -258,7 +258,7 @@ the suite against a small warehouse kept in memory with one flaw at a time,
 Two things keep it from being too hard. One statement per kind is enough, and
 only reading, copying, creating, changing and dropping cannot be left out.
 
-Snowflake passed the first 43 of these 44 checks on the real account (2026-12-15, 55 seconds,
+Snowflake passes all 44 checks on the real account (2026-12-16, about a minute,
 two temporary spaces made and dropped). With every rollout's role
 deliberately given to every login, 10 of them failed, as they should. The
 check on reading another rollout's queries was not among those ten: that
