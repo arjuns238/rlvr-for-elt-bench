@@ -3,7 +3,7 @@
 #
 # This is the benchmark's own shared agent image, `elt-swe`, built from its
 # Dockerfile without changes: Python 3.11 with dbt (Snowflake, Databricks and
-# Redshift adapters), Terraform, the Snowflake connector, the AWS CLI and psql
+# Redshift adapters), Terraform, the Snowflake connector, the AWS CLI and Postgres
 # libraries. The benchmark's per-agent images (Claude, Codex, ...) add only
 # that agent's own program on top, which we do not need.
 #

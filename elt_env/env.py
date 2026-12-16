@@ -55,8 +55,10 @@ AGENT_IMAGE = "elt-swe"                      # the benchmark's own image for age
 SOURCE_NETWORK = "elt-docker_elt_network"    # the Docker network of the task's source databases
 WORKDIR = "/workspace"
 
+# The benchmark's own sentence names psql here, which its image does not have: 47 of 105 saved
+# rollouts spent a command finding that out. The programs named below are all installed.
 TOOL_PARAGRAPH = """TOOL USAGE:
-  - bash: run a shell command in the container (cwd = `{workdir}`). All commands — terraform, dbt, python, psql, etc. — run here, and files are read and written with shell commands too. A command is stopped after {command_timeout} seconds.
+  - bash: run a shell command in the container (cwd = `{workdir}`). All commands — terraform, dbt, python, aws, etc. — run here, and files are read and written with shell commands too. A command is stopped after {command_timeout} seconds.
 
 Each reply should say briefly what you are going to do next and then make one tool call. A reply without a tool call ends the task, so only do that when the pipeline is finished or you give up."""
 

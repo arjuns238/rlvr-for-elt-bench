@@ -365,6 +365,16 @@ def test_a_rollout_stopped_by_the_turn_limit_is_still_graded(world):
     assert step.episode_done and step.reward == 1.0 and step.metrics["max_turns"] == 1.0
 
 
+def test_the_tool_description_names_only_programs_the_agent_image_has():
+    """The benchmark's image has a Postgres library for Python and no psql program."""
+    from elt_env import official
+    import re
+    named = re.search(r"All commands — (.*?), etc\.", env_module.TOOL_PARAGRAPH).group(1).split(", ")
+    assert named == ["terraform", "dbt", "python", "aws"]
+    image = (official.benchmark_dir() / "agents" / "SWE-agent" / "docker" / "elt-swe" / "Dockerfile").read_text()
+    assert "postgresql-client" not in image and all(word in image for word in ("terraform", "dbt-core", "awscli", "FROM python"))
+
+
 # ---------------------------------------------------------------------------
 # A rollout the cookbook ends by itself is graded too
 # ---------------------------------------------------------------------------
