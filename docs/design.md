@@ -171,7 +171,8 @@ value function: with a verifiable reward only at the end of a rollout, the
 other rollouts of the same task are the baseline. Two things GRPO as published
 does are not done, because the cookbook's loop does not do them by default:
 the advantages are not divided by the group's standard deviation, and there is
-no KL penalty (`kl_penalty_coef` 0). Every real run used `--loss-fn ppo`, the
+no KL penalty (`kl_penalty_coef` 0; the cookbook's own recipes for agents and
+for code leave it at 0 as well, and take one update per batch). Every real run used `--loss-fn ppo`, the
 cookbook's clipped loss, where the script's own default is its plain
 `importance_sampling` loss. At the settings used the two coincide: there is
 one optimizer update per batch (`num_substeps` 1), taken from the weights the
