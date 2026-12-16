@@ -168,6 +168,14 @@ can reach only it, Airbyte workspace, container, and a guard process that
 decides what the container can reach. All are removed afterwards, whether or
 not the rollout was graded.
 
+Every run ends by looking for what is left (`elt_env/leftovers.py`): on the
+VM, in Airbyte and in the warehouse. No answer is not "nothing there". If the
+VM cannot be asked, the report says it could not check and names the scripts
+that remove what is there, because the lost connection that stops the
+question is the same one that stops the cleanup. It did not always: a run
+that lost its connection while the laptop slept reported "nothing left
+behind" with four containers on the VM (section 6).
+
 **Adding a warehouse.** The environment never names Snowflake. It is handed a
 destination and asks it eight things (`elt_env/destination.py`): make and drop
 a rollout's private space, list the ones that exist, what to write into the
@@ -516,7 +524,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (480 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (494 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |
@@ -532,6 +540,8 @@ Measured on two training steps of four `human_resources` rollouts each
 | The same code with a real model on Tinker, on stand-ins (no VM): the README's two commands, and a training step with the per-turn token limit set to 8 to force the cut-off ending | two training steps applied (rewards differed in both groups, 15,025 tokens trained on, under 2 cents); one model rollout ran 9 turns and was graded; in the forced run all four rollouts were ended by the cookbook at the token limit, all four were graded by the reward function (0.5, 0.5, 0.5, 1.0 from the stand-in), none below zero, and the step applied. Stand-in grades are not results |
 | The README followed from nothing: a fresh clone and a second, new VM (2026-12-15, 42 minutes of a 4-CPU VM, deleted afterwards) | three things failed as written and are fixed: the copy step needed a folder that did not exist yet, the VM scripts were not marked executable, and the scripts' own usage lines disagreed with the README. After that every step ran through. From the fresh clone against the new VM: do-nothing rollout of `human_resources` 0.0, the saved hand solution 1.0 (every table loaded through Airbyte, both models right), nothing left behind. The Snowflake account was the existing one; its set-up from nothing was not repeated |
 | Everything on one machine: the repository cloned on that VM, `--host azureuser@localhost` | do-nothing rollout 0.0 and the saved solution 1.0, nothing left behind |
+| The README's second and third commands on the final code (commit `95f965f`, 2026-12-15, `human_resources`, `Qwen4-35B-A3B`, 16 CPUs) | **One model rollout:** ran its 60 turns, was graded 0.33 (two tables loaded through Airbyte, the one on S3 not, no data model built: the model spent its turns on that source's settings, and read why its sync failed at the documented address), nothing left behind. The saved hand solution scored 1.0 on the same VM straight after, so the stack was sound. **Two training steps of four rollouts (`ppo`):** rewards 1.0, 1.0, 1.0, 0.75 then 0.75, 0.75, 1.0, 1.0; all 8 graded, every table loaded through Airbyte in all 8, both groups had differing rewards, both steps applied; 12 and 13 minutes a step, $0.77 of Tinker; nothing left behind (checked with the corrected report of the next row, which was in the working tree for these two steps; the environment's code was otherwise that commit). Not evidence of learning. Every rollout ended by itself, so the grading of rollouts the cookbook ends has still only run on stand-ins |
+| The first attempt at those two training steps, cut off | the laptop went to sleep in the second step and came back on another network address, which the VM's firewall refused. The first step had applied (1.0, 0.75, 0.75, 1.0); the second did not: three rollouts were graded 1.0 and the fourth was 28 minutes into its 30 when the laptop slept. Its log has the cleanup's warnings that the VM could not be reached. The cleanup could not reach the VM, and the run still ended with "nothing left behind" while four containers, guards and Airbyte workspaces were there. That report is fixed (it now says it could not check, `tests/test_leftovers.py`), the leftovers were removed by hand with the VM scripts, and the README says to keep the machine awake. The VM ran at 16 CPUs for 4.8 hours in all, not the 45 minutes planned |
 | A rollout reading why its own sync failed, and the log | on the real stack, a scripted rollout with a sync made to fail: reason and logs readable from inside the container (26 of 26 checks), the page's commands work as printed, other rollouts' jobs and the rest of the internal API refused, none of Airbyte's secrets in the records |
 
 **Does the model learn?** Not visibly, in what could be afforded. Twelve steps

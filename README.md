@@ -22,7 +22,7 @@ uv sync                         # uses Python 3.11 (.python-version), which uv d
 uv run pytest
 ```
 
-About 480 tests, a minute and a half. They need no account, no key and no network:
+About 490 tests, a minute and a half. They need no account, no key and no network:
 every test runs with outside connections refused. `.github/workflows/tests.yml`
 runs the same three commands on Linux at every push.
 
@@ -54,6 +54,7 @@ models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
 | `test_airbyte.py`, `test_gateway.py` | reading Airbyte's records; the gateway that keeps only declared sources and lets a rollout read the record and log of its own jobs; the page that documents this |
 | `test_snowflake.py` | what the Snowflake destination asks Snowflake to do, against a recording connection; that every destination has the same methods |
 | `test_conformance.py` | the checks every destination has to pass, run against a small warehouse kept in memory with one flaw at a time: each flaw must fail exactly the checks it breaks |
+| `test_leftovers.py` | the report on what a run left behind: it names what is left, and when the VM cannot be asked it says so instead of "nothing left behind" |
 | `test_destination.py` | every place outside the destination file that depends on the warehouse: the lookup by name, the task files a rollout is given (the real start script, run against a made-up home folder), the API connector's version, the content check |
 | `test_dataset.py`, `test_scripts.py` | the training batches; cutting a training run short; the evaluation summary; the timing breakdown |
 | `test_official.py`, `test_sandbox.py`, `test_dry_run_parity.py` | the benchmark's own code as used here; running commands; replay of a hand-solved task against the official grader |
@@ -85,6 +86,16 @@ uv run --extra snowflake python scripts/train.py --host azureuser@<vm address> -
 Each step runs a group of rollouts of a task at the same time, grades each one,
 centres the rewards within the group and takes one optimizer step on Tinker.
 A group of four needs a 16-CPU VM (see "Capacity").
+
+**Keep the machine that runs these commands awake and connected for the whole
+run.** The rollouts' commands and the grading go from this machine to the VM
+over SSH, so a laptop that goes to sleep stops the run where it is: rollouts
+are dropped, their step is lost, and the cleanup cannot reach the VM. On
+macOS, put `caffeinate -i` in front of the command and leave the lid open; or
+run everything on the VM itself (see "Everything on one machine"). Every
+command ends by saying what was left behind. If it could not ask the VM, it
+says so ("COULD NOT CHECK ...") and names the two scripts that remove what is
+there; it does not report "nothing left behind" on no answer.
 
 For a run of many steps, `--save-every 5 --keep-checkpoint` saves the weights
 on the way (a run that dies goes on from there with `--log-path <its folder>`;
@@ -136,6 +147,8 @@ of a training run spent its time.
 | The same code with a real model on Tinker, on stand-ins (no VM): the README's two commands, and a training step with the per-turn token limit set to 8 to force the cut-off ending | two training steps applied (rewards differed in both groups, 15,025 tokens trained on, under 2 cents); one model rollout ran 9 turns and was graded; in the forced run all four rollouts were ended by the cookbook at the token limit, all four were graded by the reward function (0.5, 0.5, 0.5, 1.0 from the stand-in), none below zero, and the step applied. Stand-in grades are not results |
 | The README followed from nothing: a fresh clone and a second, new VM (2026-12-15, 42 minutes of a 4-CPU VM, deleted afterwards) | three things failed as written and are fixed: the copy step needed a folder that did not exist yet, the VM scripts were not marked executable, and the scripts' own usage lines disagreed with the README. After that every step ran through. From the fresh clone against the new VM: do-nothing rollout of `human_resources` 0.0, the saved hand solution 1.0 (every table loaded through Airbyte, both models right), nothing left behind. The Snowflake account was the existing one; its set-up from nothing was not repeated |
 | Everything on one machine: the repository cloned on that VM, `--host azureuser@localhost` | do-nothing rollout 0.0 and the saved solution 1.0, nothing left behind |
+| The README's second and third commands on the final code (commit `95f965f`, 2026-12-15, `human_resources`, `Qwen4-35B-A3B`, 16 CPUs) | **One model rollout:** ran its 60 turns, was graded 0.33 (two tables loaded through Airbyte, the one on S3 not, no data model built: the model spent its turns on that source's settings, and read why its sync failed at the documented address), nothing left behind. The saved hand solution scored 1.0 on the same VM straight after, so the stack was sound. **Two training steps of four rollouts (`ppo`):** rewards 1.0, 1.0, 1.0, 0.75 then 0.75, 0.75, 1.0, 1.0; all 8 graded, every table loaded through Airbyte in all 8, both groups had differing rewards, both steps applied; 12 and 13 minutes a step, $0.77 of Tinker; nothing left behind (checked with the corrected report of the next row, which was in the working tree for these two steps; the environment's code was otherwise that commit). Not evidence of learning. Every rollout ended by itself, so the grading of rollouts the cookbook ends has still only run on stand-ins |
+| The first attempt at those two training steps, cut off | the laptop went to sleep in the second step and came back on another network address, which the VM's firewall refused. The first step had applied (1.0, 0.75, 0.75, 1.0); the second did not: three rollouts were graded 1.0 and the fourth was 28 minutes into its 30 when the laptop slept. Its log has the cleanup's warnings that the VM could not be reached. The cleanup could not reach the VM, and the run still ended with "nothing left behind" while four containers, guards and Airbyte workspaces were there. That report is fixed (it now says it could not check, `tests/test_leftovers.py`), the leftovers were removed by hand with the VM scripts, and the README says to keep the machine awake. The VM ran at 16 CPUs for 4.8 hours in all, not the 45 minutes planned |
 
 Which state of the code each row ran on: the final check ran on the code as it is; the side-by-side check, the baseline
 and the twelve training steps ran before a rollout could read its failed jobs. The two training steps, the single scripted
