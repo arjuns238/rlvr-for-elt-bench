@@ -28,6 +28,11 @@
 #   ssh azureuser@<vm ip> 'elt-env/scripts/vm/install_airbyte.sh'
 set -euo pipefail
 
+if ! docker info >/dev/null 2>&1; then
+  echo "this login may not run docker. If install_base.sh has just run, log out of this machine and in again, then run this again." >&2
+  exit 1
+fi
+
 ABCTL_VERSION="v0.29.0"
 AIRBYTE_CHART_VERSION="1.5.1"
 AIRBYTE_PORT=8000

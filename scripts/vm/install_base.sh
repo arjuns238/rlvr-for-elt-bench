@@ -61,3 +61,9 @@ docker --version
 docker compose version
 psql --version
 python3 --version
+
+if ! docker info >/dev/null 2>&1; then
+  echo
+  echo "NOW LOG OUT OF THIS MACHINE AND IN AGAIN, then go on with install_airbyte.sh."
+  echo "This user may run docker from the next login on; in this one the next scripts would fail."
+fi

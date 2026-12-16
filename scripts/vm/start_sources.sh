@@ -117,6 +117,17 @@ wait_until_ready() {
   echo "Postgres, MongoDB, LocalStack and the REST API answer"
 }
 
+wait_for_airbyte() {
+  # After a restart of the VM, Airbyte answers with an error page for a few minutes, and a rollout
+  # started in that time fails. Every restart needs this script anyway, so it ends only when Airbyte answers.
+  local tries=0
+  until curl -sf -o /dev/null --max-time 5 http://localhost:8000/api/v1/health; do
+    tries=$((tries + 1)); [ "$tries" -lt 120 ] || { echo "Airbyte did not answer within ten minutes" >&2; return 1; }
+    sleep 5
+  done
+  echo "Airbyte answers"
+}
+
 load_task() {
   # The benchmark's own loader for this task (setup/sources/<task>/data.sh): Postgres and S3.
   # It signs in to Postgres as the admin, over the network, with the published password.
@@ -182,3 +193,4 @@ step "load $TASK into MongoDB" load_mongodb
 step "let rollouts read $TASK" let_rollouts_read
 step "record what the sources hold" "$VENV/bin/python" "$HERE/source_fingerprint.py" "$TASK" --as-loaded
 step "what is loaded" report
+step "wait for Airbyte" wait_for_airbyte

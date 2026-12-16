@@ -113,8 +113,12 @@ reward the environment paid and the grade, and removes everything again. It
 needs the set-up under "The real stack" below, and spends a few cents of Tinker
 credit.
 
-To see the same path without a model:
-`scripts/scripted_rollout.py --policy nothing` must score 0.0.
+To see the same path without a model, with a rollout that does nothing and
+must score 0.0:
+
+```bash
+uv run --extra snowflake python scripts/scripted_rollout.py --host azureuser@<vm address> --policy nothing
+```
 
 ### 3. Training steps on real rewards
 
@@ -243,7 +247,7 @@ Azure or on the user name `azureuser`, which is only what `vm.sh` creates.
 Then on the VM, from `~/elt-env`, in this order:
 
 ```bash
-scripts/vm/install_base.sh
+scripts/vm/install_base.sh                  # then log out of the VM and in again: docker needs a new login
 scripts/vm/install_airbyte.sh
 scripts/vm/download_benchmark.sh
 scripts/vm/start_sources.sh <task>          # once per task, and again after every restart of the VM
@@ -253,6 +257,8 @@ scripts/vm/build_agent_image.sh             # builds elt-swe and elt-swe:restric
 
 `start_sources.sh` also closes the source containers to everything but reading
 the task's data, and no rollout starts otherwise.
+After a restart of the VM it also waits until Airbyte answers again, which takes
+a few minutes; a rollout started before that fails.
 `scripts/vm/check_sources.sh <task>` checks that they are closed. (It needs
 Docker Compose 2.24.4 or later, which `install_base.sh` installs.)
 
@@ -305,6 +311,15 @@ three to four times longer and one correct solution was cut off by a time
 limit. These figures are for `human_resources`, which has three tables. A
 task with more tables runs more syncs: one rollout of `address` (nine tables)
 took 14 minutes on 4 CPUs.
+
+To give an Azure VM 16 CPUs, from the laptop:
+
+```bash
+scripts/azure/vm.sh stop
+scripts/azure/vm.sh resize Standard_D16s_v4      # $0.768 per hour while it runs, instead of $0.192
+scripts/azure/vm.sh start
+ssh azureuser@<vm address> 'elt-env/scripts/vm/start_sources.sh <task>'      # as after every restart; the address stays the same
+```
 
 ## Supported tasks and warehouses
 

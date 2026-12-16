@@ -224,6 +224,21 @@ def test_the_sources_are_not_touched_while_a_rollout_exists(vm):
     assert not vm.sql and not vm.rules
 
 
+@pytest.mark.parametrize("refusals, ends_well", [(0, True), (3, True), (1000, False)])
+def test_starting_the_sources_ends_only_when_airbyte_answers(tmp_path, refusals, ends_well):
+    """After a restart of the VM, Airbyte refuses for a few minutes. A rollout started then fails."""
+    script = (VM_SCRIPTS / "start_sources.sh").read_text()
+    assert re.findall(r'^step .*', script, re.M)[-1] == 'step "wait for Airbyte" wait_for_airbyte'
+    function = re.search(r"^wait_for_airbyte\(\) \{.*?^\}", script, re.M | re.S).group(0)
+    asked = tmp_path / "asked"
+    stand_ins = f"""curl() {{ echo "$*" >> {asked}; [ "$(wc -l < {asked})" -gt {refusals} ]; }}; sleep() {{ :; }}"""
+    done = subprocess.run(["bash", "-c", f"set -euo pipefail; {stand_ins}\n{function}\nwait_for_airbyte"],
+                          capture_output=True, text=True)
+    assert (done.returncode == 0) == ends_well
+    assert ("Airbyte answers" in done.stdout) == ends_well and ("did not answer" in done.stderr) == (not ends_well)
+    assert len(asked.read_text().splitlines()) == (refusals + 1 if ends_well else 120)
+
+
 @pytest.fixture
 def ready(vm):
     """... with the benchmark's input folder for the task, whose config.yaml holds the admin's login."""
