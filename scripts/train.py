@@ -136,6 +136,16 @@ async def run_with_limits(training_run, groups: list[EltEnvGroupBuilder], time_l
     return outcome
 
 
+# The loss Tinker applies to each rollout's advantage, which the cookbook has already centred on
+# its group's mean. The names are Tinker's. Neither loss learns a value function: `ppo` is named
+# after the algorithm its clip comes from, and is not that algorithm's actor and critic.
+LOSSES = {
+    "ppo": "the policy-gradient loss with the probability ratio clipped, which is the objective GRPO uses",
+    "importance_sampling": "the same loss without the clip (the cookbook's own default)",
+}
+DEFAULT_LOSS = "ppo"        # what every real run recorded in docs/design.md used
+
+
 async def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     where = parser.add_mutually_exclusive_group(required=True)
@@ -159,8 +169,10 @@ async def main() -> None:
     parser.add_argument("--time-limit", type=int, default=7200, help="seconds for the whole run")
     parser.add_argument("--learning-rate", type=float, default=1e-5, help="the cookbook's Harbor RL recipe uses 1e-5")
     parser.add_argument("--lora-rank", type=int, default=32)
-    parser.add_argument("--loss-fn", default="importance_sampling",
-                        help="the cookbook's default for this loop; 'ppo' is the clipped objective GRPO uses")
+    parser.add_argument("--loss-fn", default=DEFAULT_LOSS, choices=tuple(LOSSES),
+                        help="the loss Tinker applies to the group-centred advantages, by Tinker's name for it: "
+                             + "; ".join(f"{name} = {what}" for name, what in LOSSES.items())
+                             + f". With one optimizer update per batch, as here, they give the same update. Default: {DEFAULT_LOSS}")
     parser.add_argument("--keep-checkpoint", action="store_true", help="do not delete the saved weights at the end")
     parser.add_argument("--save-every", type=int, default=0, help="also save the weights every this many steps (0: only at the end)")
     parser.add_argument("--log-path", default=None,

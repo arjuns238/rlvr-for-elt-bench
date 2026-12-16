@@ -8,8 +8,9 @@ In each rollout a language model is given an ELT-Bench task and a shell. It
 has to configure Airbyte through Terraform to load the task's source tables
 into a warehouse, write dbt models for the data models the task asks for, and
 stop. The environment then reads the warehouse and Airbyte's records and
-returns a reward. The design, the reward's rules and the ways of cheating that
-were closed are in [docs/design.md](docs/design.md).
+returns a reward. The design, the reward's rules, the ways of cheating that
+were closed and what has been run on the real stack are in
+[docs/design.md](docs/design.md).
 
 ## The three things to run
 
@@ -117,16 +118,16 @@ To see the same path without a model:
 ### 3. Training steps on real rewards
 
 ```bash
-uv run --extra snowflake python scripts/train.py --host azureuser@<vm address> --steps 2 --group-size 4 --loss-fn ppo
+uv run --extra snowflake python scripts/train.py --host azureuser@<vm address> --steps 2 --group-size 4
 ```
 
 Each step runs a group of rollouts of a task at the same time, grades each one,
 centres the rewards within the group and takes one optimizer step on Tinker.
-That is the group-relative scheme of GRPO: a rollout is compared with the
-other rollouts of the same task, and there is no learned value function.
-`--loss-fn ppo` picks the clipped loss; `docs/design.md` (section 3) says
-exactly what is and is not GRPO here. A group of four needs a 16-CPU VM (see
-"Capacity").
+That is the scheme of GRPO, on the Tinker cookbook's training loop: a rollout
+is compared with the other rollouts of the same task, there is no learned
+value function, and the loss is GRPO's clipped policy-gradient loss.
+`docs/design.md` (section 3) says exactly what is and is not GRPO here. A
+group of four needs a 16-CPU VM (see "Capacity").
 
 **Keep the machine that runs these commands awake and connected for the whole
 run.** The rollouts' commands and the grading go from this machine to the VM
@@ -140,8 +141,8 @@ there; it does not report "nothing left behind" on no answer.
 
 For a run of many steps, `--save-every 5 --keep-checkpoint` saves the weights
 on the way (a run that dies goes on from there with `--log-path <its folder>`;
-do not save every step, Tinker's free checkpoint storage ran out at the
-twelfth save),
+do not save every step, Tinker's free checkpoint storage is full after about
+twelve saves),
 `--compute-post-kl` logs how far each update moved the model,
 `--stop-after-equal-groups 4` stops a run whose groups keep coming out with
 equal rewards, and `--time-limit` has to be raised above its two hours.
@@ -189,58 +190,6 @@ conversation outgrows the context window or a reply cannot be read, and by
 default gives it -0.1 without grading. Here those rollouts are graded on their
 warehouse like any other, and the cookbook's flat rewards are set to zero.
 
-## What has been run
-
-Everything below ran on the real stack (an Azure VM, Snowflake, Tinker) unless
-it says otherwise. `docs/design.md`, section 6, has each run in full: which
-code it ran on, what each rollout got wrong, and what it cost.
-
-| Check | Result |
-|---|---|
-| Tests | pass, and on Linux at every push |
-| This README followed from nothing: a fresh clone and a new VM | every step runs through, after three fixes to the README and the scripts that this found; do-nothing rollout 0.0, a correct scripted solution 1.0. The same with everything on one machine (`--host <user>@localhost`) |
-| Deliberate attacks | Airbyte pointed at the published answers, by name, by numeric address, hidden in other settings, or by changing a declared source afterwards: refused by the gateway and the source removed (16 of 16 cases as intended). A source row changed: the rollout was not graded. Other workspaces through the gateway: refused |
-| The checks every destination has to pass | Snowflake passes all 43 on the real account |
-| A rollout reading why its own sync failed | with a sync made to fail: the reason and the logs readable from inside the container, everything else refused (26 of 26 checks) |
-| Model rollouts (`Qwen4-35B-A3B`) | `human_resources` (3 tables, 2 data models): 1.0, 0.75 and 0.33 on three occasions. `address` (9 tables from all five kinds of source, 1 data model): 0.5, every table loaded through Airbyte, the data model wrong |
-| Baseline of four more tasks, 4 rollouts each, no training | `trains` 1.0, 1.0, 1.0, 1.0; `instagram_business` 1.0, 1.0, 1.0, 1.0; `amplitude` 0.67 four times (the same 2 of 54 columns wrong each time); `youtube_analytics` 0.83, 0.67, 0.67, 0.5. All 16 graded, every table loaded through Airbyte |
-| Two training steps on `human_resources`, 4 rollouts each | rewards 1.0, 1.0, 1.0, 0.75 then 0.75, 0.75, 1.0, 1.0; all 8 rollouts graded; both steps applied; 12 and 13 minutes a step; $0.77 of Tinker |
-| Six training steps on three tasks drawn at random (`cs_semester`, `linkedin`, `genes`) | all 24 rollouts graded, every table loaded through Airbyte in every one, all six groups had differing rewards (14 rollouts at 1.0, the rest between 0.5 and 0.83), all six steps applied; 97 minutes, $3.15 of Tinker |
-| Twelve training steps on `youtube_analytics`, 4 rollouts each | 45 of 48 rollouts graded; 10 of the 12 groups had differing rewards; mean reward 0.69 over steps 0 to 5 and 0.67 over steps 6 to 11; 3 h 40 min, about $4.60 of Tinker |
-| Four rollouts at once | four scripted correct solutions of `human_resources`: set up in 12 s together, all four 1.0, removed in about 5 s |
-
-Every run listed ended with nothing left behind on the VM, in Airbyte or in
-Snowflake, except one that lost its connection to the VM; its leftovers were
-removed by hand, and the end-of-run report now says when it could not check
-(section 3 of the design).
-
-The training runs were sized to show the loop working on real rewards, not to
-produce a learning curve: the longest is 48 rollouts, where the published runs
-read for the reward (`docs/design.md`, section 2) used 14,000 and more.
-
-### Checks that can be run again
-
-The attacks can be run again. From the laptop, 16 cases against a rollout's
-Airbyte gateway, from inside its container (the last line printed says how many
-went as intended):
-
-```bash
-uv run --extra snowflake python scripts/scripted_rollout.py --host azureuser@<vm address> --task address \
-    --policy solution --solution-dir scripts/probes/source_probe/files --commands-file scripts/probes/source_probe/commands.txt
-```
-
-On the VM, `bash ~/elt-env/scripts/vm/cluster_reach.sh` shows what Airbyte's own
-cluster can reach.
-
-Reading a failed job can be checked again in the same way. It needs a pipeline
-whose sync fails (for example a scripted solution whose destination names a
-database that does not exist). `scripts/probes/job_logs_probe/files/` holds two
-scripts to add to that solution's files and run after the sync has failed:
-`job_logs_probe.py` (what can and cannot be read) and `page_commands.py` (the
-commands of `documentation/job_logs.md`, as printed). On the VM,
-`bash ~/elt-env/scripts/vm/job_record_secrets.sh <job id>` counts Airbyte's own
-secrets in a job's full record and prints no value.
-
 ## Layout
 
 | Path | What is there |
@@ -256,7 +205,7 @@ secrets in a job's full record and prints no value.
 | `elt_env/standins.py` | Stand-ins for the VM, warehouse and Airbyte, for tests. They work for every task and warehouse name. |
 | `scripts/` | The commands above (`model_rollout.py`, `train.py`, `evaluate.py`, `scripted_rollout.py`, `time_breakdown.py`), `rollouts_page.py` (one HTML page for reading a training run's rollouts turn by turn, with secrets masked), plus set-up scripts for Azure, Snowflake and the VM. |
 | `tests/` | The tests. |
-| `docs/design.md` | The design. |
+| `docs/design.md` | The design, and what has been run. |
 
 ## The real stack
 
@@ -365,8 +314,8 @@ took 14 minutes on 4 CPUs.
   files, and the benchmark's REST API connector, which is published into each
   rollout's own Airbyte workspace). Nine of the 100 tasks have been run end to
   end on the real stack: `human_resources`, `address`, `amplitude`, `trains`,
-  `instagram_business`, `youtube_analytics` and, drawn at random for a final
-  check, `cs_semester`, `linkedin` and `genes`. All 100 run end to
+  `instagram_business`, `youtube_analytics`, `cs_semester`, `linkedin` and
+  `genes`. All 100 run end to
   end on the simulated stack, which checks what is read from each task's
   files, not its real sources. Each task needs its sources loaded on the VM
   (`scripts/vm/start_sources.sh <task>`), its ground truth downloaded, and its

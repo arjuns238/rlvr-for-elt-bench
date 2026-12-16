@@ -245,3 +245,39 @@ def test_the_rollouts_page_masks_secrets_wherever_they_appear(tmp_path, monkeypa
     assert password not in page and account not in page
     assert "rollout:<masked>" in page and "--password <masked>" in page and "<account>.snowflakecomputing.com" not in page
     assert "ELT_ROLLOUT_AB12CD34" in page and "I'll look around." in page       # the rest is still there
+
+
+# ---------------------------------------------------------------------------
+# Which loss a training run uses (scripts/train.py)
+# ---------------------------------------------------------------------------
+
+def run_train(*arguments):
+    import subprocess
+    import sys
+    from pathlib import Path
+    script = Path(__file__).resolve().parents[1] / "scripts" / "train.py"
+    return subprocess.run([sys.executable, str(script), *arguments], capture_output=True, text=True, timeout=120)
+
+
+def test_the_default_loss_is_the_clipped_one_every_real_run_used():
+    """The README's training command names no loss, so the default has to be the one the recorded runs used."""
+    from pathlib import Path
+    assert train.DEFAULT_LOSS == "ppo" and set(train.LOSSES) == {"ppo", "importance_sampling"}
+    source = Path(train.__file__).read_text()
+    assert 'add_argument("--loss-fn", default=DEFAULT_LOSS, choices=tuple(LOSSES)' in source
+    readme = (Path(train.__file__).resolve().parents[1] / "README.md").read_text()
+    commands = [line for line in readme.splitlines() if "scripts/train.py" in line and line.startswith("uv run")]
+    assert commands and all("--loss-fn" not in line for line in commands)
+
+
+def test_the_help_says_what_each_loss_is_and_that_the_names_are_tinkers():
+    said = " ".join(run_train("--help").stdout.split()).replace("- ", "-")      # argparse breaks lines at hyphens
+    assert "by Tinker's name for it" in said and "ppo = the policy-gradient loss with the probability ratio clipped" in said
+    assert "the objective GRPO uses" in said and "importance_sampling = the same loss without the clip" in said
+    assert "Default: ppo" in said
+
+
+@pytest.mark.parametrize("name", ["grpo", "PPO", "cross_entropy"])
+def test_a_loss_that_has_not_been_run_here_is_refused_before_anything_starts(name):
+    done = run_train("--stand-ins", "--loss-fn", name)
+    assert done.returncode == 2 and "invalid choice" in done.stderr
