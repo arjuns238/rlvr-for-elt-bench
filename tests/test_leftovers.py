@@ -20,7 +20,7 @@ from elt_env.leftovers import NOT_CHECKED, describe, find_leftovers
 from elt_env.sandbox import HostResult
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-CLEAN = "containers: \nguards: \nfolders: \nworkspaces: \n"
+CLEAN = "containers: \nguards: \nfolders: \nsource_logins: \nworkspaces: \n"
 
 
 class Host:
@@ -50,9 +50,9 @@ def test_a_clean_answer_from_both_sides_is_nothing_left_behind():
 
 
 def test_what_is_left_is_named_by_kind():
-    answer = HostResult(0, "containers: agent-a agent-b \nguards: 41 \nfolders: a \nworkspaces: \n", "")
+    answer = HostResult(0, "containers: agent-a agent-b \nguards: 41 \nfolders: a \nsource_logins: rollout_a \nworkspaces: \n", "")
     assert report(answer, ["ELT_ROLLOUT_AB12"]) == (
-        "LEFT BEHIND: containers: agent-a agent-b; guards: 41; folders: a; warehouse: ELT_ROLLOUT_AB12")
+        "LEFT BEHIND: containers: agent-a agent-b; guards: 41; folders: a; source_logins: rollout_a; warehouse: ELT_ROLLOUT_AB12")
 
 
 NO_ANSWER = {
@@ -81,7 +81,7 @@ def test_what_the_warehouse_still_holds_is_reported_next_to_a_machine_that_did_n
 
 def test_what_a_half_answer_did_list_is_still_reported():
     said = report(HostResult(1, "containers: agent-a \n", "airbyte did not answer"))
-    assert "COULD NOT CHECK" in said and "no answer about: guards, folders, workspaces" in said
+    assert "COULD NOT CHECK" in said and "no answer about: guards, folders, source_logins, workspaces" in said
     assert "LEFT BEHIND: containers: agent-a" in said
 
 
@@ -89,11 +89,12 @@ def test_what_a_half_answer_did_list_is_still_reported():
 # The listing script itself, with a made-up `docker` and a made-up Airbyte helper beside it
 # ---------------------------------------------------------------------------
 
-def run_listing(tmp_path, docker: str, airbyte: str) -> subprocess.CompletedProcess:
+def run_listing(tmp_path, docker: str, airbyte: str, postgres: str = "true") -> subprocess.CompletedProcess:
     scripts = tmp_path / "vm"
     scripts.mkdir()
     shutil.copy(REPO_ROOT / "scripts" / "vm" / "leftovers.sh", scripts / "leftovers.sh")
     (scripts / "airbyte_jobs.sh").write_text("#!/bin/sh\n" + airbyte + "\n")
+    (scripts / "source_login.sh").write_text("#!/bin/sh\n" + postgres + "\n")
     programs = tmp_path / "bin"
     programs.mkdir()
     (programs / "docker").write_text("#!/bin/sh\n" + docker + "\n")
@@ -108,24 +109,28 @@ TWO_WORKSPACES = r"printf 'w-default\tDefault Workspace\nw-rollout\thuman_resour
 def test_the_listing_names_containers_and_workspaces_and_leaves_the_default_workspace_out(tmp_path):
     (tmp_path / "rollouts" / "human_resources-ab12cd34").mkdir(parents=True)
     (tmp_path / "rollouts" / "dryrun1").mkdir()
-    done = run_listing(tmp_path, docker="echo agent-human_resources-ab12cd34; echo some-other-container", airbyte=TWO_WORKSPACES)
+    done = run_listing(tmp_path, docker="echo agent-human_resources-ab12cd34; echo some-other-container", airbyte=TWO_WORKSPACES,
+                       postgres="echo rollout_human_resources_ab12cd34")
     assert done.returncode == 0, done.stderr
     listed = dict(line.split(":", 1) for line in done.stdout.splitlines())
     assert listed["containers"].split() == ["agent-human_resources-ab12cd34"]
     assert listed["folders"].split() == ["human_resources-ab12cd34"] and listed["workspaces"].split() == ["w-rollout"]
+    assert listed["source_logins"].split() == ["rollout_human_resources_ab12cd34"]
 
 
 def test_the_listing_of_a_clean_machine_has_every_kind_and_nothing_in_it(tmp_path):
     done = run_listing(tmp_path, docker="true", airbyte=r"printf 'w-default\tDefault Workspace\n'")
     assert done.returncode == 0, done.stderr
-    assert [line.split(":")[0] for line in done.stdout.splitlines()] == ["containers", "guards", "folders", "workspaces"]
+    assert [line.split(":")[0] for line in done.stdout.splitlines()] == ["containers", "guards", "folders", "source_logins", "workspaces"]
     assert all(not line.split(":", 1)[1].strip() for line in done.stdout.splitlines() if not line.startswith("guards"))
 
 
-@pytest.mark.parametrize("docker, airbyte", [("echo 'Cannot connect to the Docker daemon' >&2; exit 1", TWO_WORKSPACES),
-                                             ("true", "echo 'curl: (7) Failed to connect' >&2; exit 7")],
-                         ids=["Docker does not answer", "Airbyte does not answer"])
-def test_the_listing_fails_instead_of_printing_an_empty_line_for_what_it_could_not_ask(tmp_path, docker, airbyte):
+@pytest.mark.parametrize("docker, airbyte, postgres", [
+    ("echo 'Cannot connect to the Docker daemon' >&2; exit 1", TWO_WORKSPACES, "true"),
+    ("true", "echo 'curl: (7) Failed to connect' >&2; exit 7", "true"),
+    ("true", TWO_WORKSPACES, "echo 'No such container: elt-postgres' >&2; exit 1")],
+    ids=["Docker does not answer", "Airbyte does not answer", "Postgres does not answer"])
+def test_the_listing_fails_instead_of_printing_an_empty_line_for_what_it_could_not_ask(tmp_path, docker, airbyte, postgres):
     """An empty line means "none". Before this was fixed, an Airbyte that did not answer was listed as no workspaces."""
-    done = run_listing(tmp_path, docker=docker, airbyte=airbyte)
+    done = run_listing(tmp_path, docker=docker, airbyte=airbyte, postgres=postgres)
     assert done.returncode != 0 and "workspaces:" not in done.stdout

@@ -23,7 +23,7 @@ uv sync                         # uses Python 3.11 (.python-version), which uv d
 uv run pytest
 ```
 
-About 490 tests, a minute and a half. They need no account, no key and no network:
+About 530 tests, two minutes. They need no account, no key and no network:
 every test runs with outside connections refused. `.github/workflows/tests.yml`
 runs the same three commands on Linux at every push.
 
@@ -56,6 +56,7 @@ models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
 | `test_snowflake.py` | what the Snowflake destination asks Snowflake to do, against a recording connection; that every destination has the same methods |
 | `test_conformance.py` | the checks every destination has to pass, run against a small warehouse kept in memory with one flaw at a time: each flaw must fail exactly the checks it breaks |
 | `test_leftovers.py` | the report on what a run left behind: it names what is left, and when the VM cannot be asked it says so instead of "nothing left behind" |
+| `test_sources.py` | a rollout's read-only login to the Postgres source, the source containers' network, and that no rollout starts while either is open |
 | `test_destination.py` | every place outside the destination file that depends on the warehouse: the lookup by name, the task files a rollout is given (the real start script, run against a made-up home folder), the API connector's version, the content check |
 | `test_dataset.py`, `test_scripts.py` | the training batches; cutting a training run short; the evaluation summary; the timing breakdown |
 | `test_official.py`, `test_sandbox.py`, `test_dry_run_parity.py` | the benchmark's own code as used here; running commands; replay of a hand-solved task against the official grader |
@@ -240,6 +241,11 @@ scripts/vm/setup_airbyte_connector.sh       # after push_snowflake_credential.sh
 scripts/vm/build_agent_image.sh             # builds elt-swe and elt-swe:restricted
 ```
 
+`start_sources.sh` also closes the source containers to everything but reading
+the task's data, and no rollout starts otherwise.
+`scripts/vm/check_sources.sh <task>` checks that they are closed. (It needs
+Docker Compose 2.24.4 or later, which `install_base.sh` installs.)
+
 Each script's first lines say what it does and what it needs. On a new 4-CPU
 VM they took about 22 minutes in all: the base install 1.5, Airbyte 11, the
 benchmark and its data 2.5, one task's sources 1.5, the connector a few
@@ -327,9 +333,10 @@ took 14 minutes on 4 CPUs.
   removes any other and says why. That rule fixes the connector and the
   settings that say where it reads from. A connector setting that redirects it
   in some way the rule does not list would get through.
-- A rollout that changes a source table is detected, not prevented: it is not
-  graded, and later groups of the run refuse to start until the source is
-  reloaded with `scripts/vm/start_sources.sh <task>`.
+- A rollout can only read the Postgres source. One that changes the MongoDB or
+  S3 source is detected, not prevented: it is not graded, and later groups of
+  the run refuse to start until the source is reloaded with
+  `scripts/vm/start_sources.sh <task>`.
 - Data models earn nothing when Airbyte's records show a load from a source
   that is none of the task's own. This is a backstop behind the gateway's
   rule and has never fired. It cannot see a source that was deleted afterwards.

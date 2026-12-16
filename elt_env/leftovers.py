@@ -1,8 +1,8 @@
 """After a run: is anything a rollout owned still there?
 
-A rollout owns a container, a network guard and a folder on the machine that
-runs Docker, an Airbyte workspace, and a database with its own login in the
-warehouse. Cleanup removes all of them; this looks afterwards, so that a
+A rollout owns a container, a network guard, a folder and a login to the
+Postgres source on the machine that runs Docker, an Airbyte workspace, and a
+database with its own login in the warehouse. Cleanup removes all of them; this looks afterwards, so that a
 cleanup that failed quietly is noticed.
 
 No answer is not "nothing there". If the machine that runs Docker cannot be
@@ -20,7 +20,7 @@ from elt_env.destination import Destination
 
 
 # What scripts/vm/leftovers.sh lists, one kind per line.
-ON_THE_HOST = ("containers", "guards", "folders", "workspaces")
+ON_THE_HOST = ("containers", "guards", "folders", "source_logins", "workspaces")
 NOT_CHECKED = "not checked"     # the key under which `find_leftovers` says why the host could not be asked
 
 
@@ -28,7 +28,7 @@ async def find_leftovers(host, destination: Destination, host_scripts: str = "el
     """What is left, by kind. Every list is empty after a clean run.
 
     If the machine that runs Docker did not answer, or answered without one of
-    its four kinds, the result has a `NOT_CHECKED` entry with the reason.
+    its kinds, the result has a `NOT_CHECKED` entry with the reason.
     """
     left: dict[str, list[str]] = {}
     try:
@@ -54,7 +54,7 @@ def describe(left: dict[str, list[str]]) -> str:
     found = "LEFT BEHIND: " + "; ".join(f"{kind}: {' '.join(names)}" for kind, names in remaining.items()) if remaining else ""
     if left.get(NOT_CHECKED):
         unchecked = ("COULD NOT CHECK the machine that runs Docker (" + " ".join(left[NOT_CHECKED]) + "): containers, "
-                     "network guards, folders and Airbyte workspaces may be left there. Look with scripts/vm/leftovers.sh "
+                     "network guards, folders, source logins and Airbyte workspaces may be left there. Look with scripts/vm/leftovers.sh "
                      "on that machine and remove them with remove_rollout.sh and `airbyte_jobs.sh delete-workspace`")
         return unchecked + (". " + found if found else ". Nothing is left in the warehouse")
     return found or "nothing left behind"

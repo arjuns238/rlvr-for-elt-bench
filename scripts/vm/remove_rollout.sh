@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs ON the VM. Removes what start_agent_container.sh made for one rollout:
-# its container, its network guard, and its folder (which holds Terraform state
-# with passwords in it).
+# its container, its network guard, its login to the Postgres source, and its folder
+# (which holds Terraform state with passwords in it).
 #
 #   remove_rollout.sh <run name>
 #
@@ -26,4 +26,7 @@ if [[ -f "$PID_FILE" ]]; then
   fi
 fi
 rm -rf "$HOME/rollouts/$RUN"
-echo "removed container agent-$RUN, its network guard and folder ~/rollouts/$RUN"
+# Last, so that a Postgres that does not answer keeps nothing else from being removed. It fails
+# the script, and the caller reports that.
+bash "$(dirname "${BASH_SOURCE[0]}")/source_login.sh" drop "$RUN"
+echo "removed container agent-$RUN, its network guard, source login and folder ~/rollouts/$RUN"

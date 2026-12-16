@@ -29,8 +29,12 @@
 # the image is `elt-swe:restricted`, the benchmark's variant with the Terraform
 # provider and dbt-utils already inside (ELT-Bench agents/common/offline-deps.Dockerfile).
 #
+# If the task has tables in Postgres, the rollout gets a login of its own there, which can
+# only read them (source_login.sh); config.yaml names that login and not the admin's. And no
+# rollout starts while the sources themselves are open (source_network.sh).
+#
 # For debugging by hand only: ELT_OPEN_NETWORK=1 skips the guard (and with it the
-# Airbyte gateway) and uses the plain image.
+# Airbyte gateway) and that check, and uses the plain image.
 set -euo pipefail
 
 RUN="${1:?run name}"; TASK="${2:?task}"
@@ -43,13 +47,21 @@ GUARD_DIR="$RUN_DIR/guard"
 CONTAINER="agent-$RUN"
 NETWORK="elt-docker_elt_network"
 
+HERE="$(dirname "${BASH_SOURCE[0]}")"
+
+# 0. The sources must be closed to anything but reading, or no rollout starts: their own
+#    way out of the VM's network, and Postgres's admin login. start_sources.sh sees to both.
+if [[ "${ELT_OPEN_NETWORK:-}" != "1" ]]; then
+  bash "$HERE/source_network.sh" check
+  bash "$HERE/source_login.sh" check-closed
+fi
+
 mkdir -p "$RUN_DIR/logs" "$GUARD_DIR"
 rm -rf "$WORKSPACE"; mkdir -p "$WORKSPACE"
 
 # 1. Copy the task's inputs for this rollout's warehouse, leaving out the credential file.
 #    The benchmark writes one input folder per warehouse; input_folder.py finds the right one
 #    and stops this script if it is not there.
-HERE="$(dirname "${BASH_SOURCE[0]}")"
 DESTINATION="$(ROLLOUT_REQUEST="$REQUEST" "$VENV/bin/python" -c \
   'import json, os; print(json.loads(os.environ["ROLLOUT_REQUEST"])["destination"])')"
 INPUTS="$("$VENV/bin/python" "$HERE/input_folder.py" "$BENCH_DIR" "$DESTINATION" "$TASK")"
@@ -85,6 +97,21 @@ yaml.safe_dump(config, open(sys.argv[1], "w"), sort_keys=False)
 json.dump(request.get("allowed_sources", []), open(sys.argv[2], "w"), indent=1)
 EOF
 chmod 600 "$WORKSPACE/config.yaml"
+
+# 2b. A Postgres login of the rollout's own in place of the admin's, which the benchmark's
+#     config.yaml holds: it can read the task's tables and do nothing else (source_login.sh).
+SOURCE_DATABASE="$("$VENV/bin/python" -c '
+import sys, yaml
+print(yaml.safe_load(open(sys.argv[1])).get("postgres", {}).get("config", {}).get("database", ""))' "$WORKSPACE/config.yaml")"
+if [[ -n "$SOURCE_DATABASE" ]]; then
+  SOURCE_LOGIN="$(bash "$HERE/source_login.sh" create "$RUN" "$SOURCE_DATABASE")"
+  SOURCE_LOGIN="$SOURCE_LOGIN" "$VENV/bin/python" - "$WORKSPACE/config.yaml" <<'EOF'
+import os, sys, yaml
+config = yaml.safe_load(open(sys.argv[1]))
+config["postgres"]["config"]["user"], config["postgres"]["config"]["password"] = os.environ["SOURCE_LOGIN"].split()
+yaml.safe_dump(config, open(sys.argv[1], "w"), sort_keys=False)
+EOF
+fi
 
 # 3. Start the guard, which sets up this rollout's Airbyte gateway, works out
 #    what the container may reach, and says how the container has to be started.

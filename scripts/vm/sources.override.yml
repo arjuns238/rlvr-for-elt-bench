@@ -1,0 +1,14 @@
+# Read by start_sources.sh together with the benchmark's own elt-docker/docker-compose.yml.
+#
+# The benchmark starts its S3 stand-in (LocalStack) with three more services and with this
+# VM's Docker socket mounted inside it. No task and no loader uses anything but S3, and a
+# rollout may talk to this container, so here it offers S3 alone and has no socket. The
+# socket was there for one of the services that are now off.
+#
+# `!override` replaces the benchmark's list instead of adding to it (Docker Compose 2.24.4+).
+services:
+  localstack:
+    environment: !override
+      - SERVICES=s3
+    volumes: !override
+      - localstack_data:/var/lib/localstack

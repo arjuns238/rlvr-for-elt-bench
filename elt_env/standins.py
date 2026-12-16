@@ -95,7 +95,7 @@ class StandInHost:
         if command[-2].endswith("source_fingerprint.py"):
             return HostResult(0, self.source_fingerprint + "\n", "")
         if command[-1].endswith("leftovers.sh"):
-            return HostResult(0, "containers: \nguards: \nfolders: \nworkspaces: \n", "")
+            return HostResult(0, "containers: \nguards: \nfolders: \nsource_logins: \nworkspaces: \n", "")
         return HostResult(0, "", "")
 
     def scripts_run(self, name: str) -> list[list[str]]:

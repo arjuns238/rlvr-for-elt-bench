@@ -1,0 +1,4 @@
+# Run inside a guarded rollout container, through scripts/scripted_rollout.py --policy solution.
+# The files under files/ are written to /workspace/elt, like the files of a scripted solution.
+python elt/source_access_probe.py
+python elt/airbyte_reads_probe.py

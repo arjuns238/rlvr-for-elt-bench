@@ -3,11 +3,12 @@
 
     source_fingerprint.py <task>
 
-Every rollout of a task reads the same source databases, and the benchmark
-gives a rollout logins that can also write to them. If a rollout changed a
-source, the content check of every rollout after it would compare against the
-wrong data. The environment takes this fingerprint when a rollout starts and
-again when it is graded; if the two differ, the rollout is not graded.
+Every rollout of a task reads the same source databases. In Postgres a rollout
+can only read (source_login.sh); MongoDB and the S3 stand-in have no such
+login, so there it could also write. If a rollout changed a source, the
+content check of every rollout after it would compare against the wrong data.
+The environment takes this fingerprint when a rollout starts and again when it
+is graded; if the two differ, the rollout is not graded.
 
 Covered: the task's Postgres tables (a hash over every row), its files on the
 S3 stand-in (their content hash) and its MongoDB database (MongoDB's own hash
@@ -30,8 +31,7 @@ from pathlib import Path
 import yaml
 
 BENCH_DIR = Path.home() / "ELT-Bench"
-# Where the source containers are reachable from the VM itself (ELT-Bench elt-docker/docker-compose.yml).
-POSTGRES_ON_THIS_MACHINE = ("localhost", "5433")
+# Where the S3 stand-in is reachable from the VM itself (ELT-Bench elt-docker/docker-compose.yml).
 S3_ON_THIS_MACHINE = "http://localhost:4566"
 # The AWS command line tool is installed next to this Python (the benchmark's requirements bring it).
 AWS = str(Path(sys.executable).parent / "aws")
@@ -49,13 +49,13 @@ def main() -> None:
 
     postgres = config.get("postgres", {}).get("config")
     if postgres:
-        host, port = POSTGRES_ON_THIS_MACHINE
         for table in sorted(postgres["tables"]):
             # One hash over all rows, whatever order they are stored in.
             query = (f"select count(*) || ':' || coalesce(md5(string_agg(md5(t::text), '' order by md5(t::text))), '') "
                      f'from "{postgres["schema"]}"."{table}" t')
-            answer = run(["psql", "-h", host, "-p", port, "-U", postgres["user"], "-d", postgres["database"],
-                          "-At", "-c", query], {"PGPASSWORD": str(postgres["password"])})
+            # Through the container's local socket: the admin cannot sign in over the network.
+            answer = run(["docker", "exec", "elt-postgres", "psql", "-X", "-U", "postgres", "-d", postgres["database"],
+                          "-At", "-c", query], {})
             parts.append(f"postgres/{table}={answer}")
 
     s3 = config.get("aws_s3")
