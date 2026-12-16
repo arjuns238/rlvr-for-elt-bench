@@ -178,6 +178,9 @@ class MemoryWarehouse:
     def state(self, space):
         return copy.deepcopy(self.tables.get(space.database))
 
+    def rights_of_everybody(self):
+        return ["a database every login may write to"] if "the account gives everybody too much" in self.flaws else []
+
     def airbyte_settings(self, space):
         return {"database": space.database}
 
@@ -226,6 +229,7 @@ FLAWS = {
     "a load into a longer name counts": {"no other load counts"},
     "a load into a shorter name counts": {"no other load counts"},
     "its own load does not count": {"a load into the rollout's own space counts"},
+    "the account gives everybody too much": {"the account gives every login nothing a rollout must not have"},
     # ---- grading
     "a failed sign-in reads as missing tables": {"a content check that cannot sign in says so, and gives no verdict"},
     "an empty space reads as loaded": {"no table counts as loaded in a space where none was loaded"},

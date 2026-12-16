@@ -31,6 +31,8 @@ imported and tested without credentials or the Snowflake driver.
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import secrets
 import shutil
@@ -51,8 +53,21 @@ from elt_env.reward import DIFFERENT, IDENTICAL, MISSING, UNCHECKED, CandidatePr
 CONTENT_CHECK_STATUS = {"identical": IDENTICAL, "identical_via_json": IDENTICAL,
                         "different": DIFFERENT, "missing_in_run": MISSING}
 
+# Snowflake gives every login some rights by itself, through the role PUBLIC, and a rollout's login
+# gets them too. These are the ones a rollout must not have; scripts/snowflake/lock_down.sql, which the
+# account's owner runs once, takes them back and says what each is.
+NOT_FOR_EVERYBODY_KINDS = {"ROLE", "WAREHOUSE", "COMPUTE_POOL", "AI_GATEWAY"}       # any right on one of these
+NOT_FOR_EVERYBODY_RIGHTS = {"USE AI FUNCTIONS", "BIND SERVICE ENDPOINT", "EXECUTE AGENT TASK"}
+NOT_FOR_EVERYBODY_ROLES = re.compile(r"SNOWFLAKE\.(.*CORTEX.*|.*AI_FUNCTIONS.*|COPILOT_USER|ML_USER|.*_REPOSITORY_USER)")
+RIGHTS_THAT_WRITE = re.compile(r"CREATE .*|OWNERSHIP|ALL.*|INSERT|UPDATE|DELETE|TRUNCATE|WRITE|MODIFY")
+OUTSIDE_STORAGE_SETTINGS = ("REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_CREATION", "REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_OPERATION",
+                            "PREVENT_LOAD_FROM_INLINE_URL", "PREVENT_UNLOAD_TO_INLINE_URL")
+
 # Snowflake's error number for "object does not exist or not authorized".
 OBJECT_DOES_NOT_EXIST = 2003
+
+
+logger = logging.getLogger(__name__)
 
 
 def _new_password(length: int = 32) -> str:
@@ -75,6 +90,29 @@ def identifier(name: str) -> str:
     if not re.fullmatch(r"[A-Z][A-Z0-9_]*", name):
         raise ValueError(f"not a plain identifier: {name!r}")
     return name
+
+
+def rights_of_everybody(cursor) -> list[str]:
+    """What every login on the account may do that a rollout must not be able to. Empty once
+    scripts/snowflake/lock_down.sql has been run. Only asks; starts no warehouse."""
+    cursor.execute("show grants to role PUBLIC")
+    columns = [column[0].lower() for column in cursor.description]
+    found = []
+    for row in cursor.fetchall():
+        grant = dict(zip(columns, row))
+        right, kind, name = (str(grant[key]).upper() for key in ("privilege", "granted_on", "name"))
+        if (kind in NOT_FOR_EVERYBODY_KINDS or right in NOT_FOR_EVERYBODY_RIGHTS or RIGHTS_THAT_WRITE.fullmatch(right)
+                or (kind == "DATABASE_ROLE" and NOT_FOR_EVERYBODY_ROLES.fullmatch(name))):
+            found.append(f"{right} on {kind} {name}")
+    for setting in OUTSIDE_STORAGE_SETTINGS:
+        rows = cursor.execute(f"show parameters like '{setting}' in account").fetchall()
+        if rows and str(rows[0][1]).lower() != "true":
+            found.append(f"{setting} is off")
+    return sorted(found)
+
+
+class AccountIsOpen(RuntimeError):
+    """The Snowflake account gives every login rights that a rollout must not have."""
 
 
 @dataclass(frozen=True)
@@ -132,6 +170,7 @@ class SnowflakeDestination:
         password = _new_password()
         with self._connect_as_harness() as connection:
             cursor = connection.cursor()
+            self._refuse_an_open_account(cursor)
             cursor.execute(f"create or replace database {database}")
             cursor.execute(f"create schema {database}.{schema}")
             cursor.execute(f"create or replace role {role}")
@@ -143,6 +182,19 @@ class SnowflakeDestination:
             cursor.execute(f"grant usage, create schema on database {database} to role {role}")
             cursor.execute(f"grant ownership on schema {database}.{schema} to role {role}")
         return RolloutLogin(username=user, password=password, role=role)
+
+    @staticmethod
+    def _refuse_an_open_account(cursor) -> None:
+        """Stop before anything is made if a rollout's login would get more than it is granted here."""
+        rights = rights_of_everybody(cursor)
+        if not rights:
+            return
+        message = ("every login on this Snowflake account, so also a rollout's, has: " + "; ".join(rights)
+                   + ". The account's owner can take that back once with scripts/snowflake/lock_down.sql")
+        if os.environ.get("ELT_ACCEPT_OPEN_ACCOUNT") == "1":       # for an account whose owner will not change it
+            logger.warning("%s. Going on, because ELT_ACCEPT_OPEN_ACCOUNT=1 is set.", message)
+            return
+        raise AccountIsOpen(message + ", or set ELT_ACCEPT_OPEN_ACCOUNT=1 to run rollouts all the same.")
 
     def drop_rollout_space(self, database: str) -> None:
         database = identifier(database)
@@ -333,6 +385,10 @@ class SnowflakeKit:
             rows = sorted(str(row[0]) for row in cursor.execute(
                 f"select note from {database}.{schema}.{self.MARKER}").fetchall()) if self.MARKER in tables else []
         return {"tables": tables, "marker_rows": rows}
+
+    def rights_of_everybody(self) -> list[str]:
+        with self.destination._connect_as_harness() as connection:
+            return rights_of_everybody(connection.cursor())
 
     def airbyte_settings(self, space) -> dict:
         credentials = self.destination._credentials()

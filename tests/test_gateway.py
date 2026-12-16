@@ -34,6 +34,7 @@ API_CONNECTOR = "api-connector-of-this-rollout"
 ADDRESS = official.task_config("address", "snowflake")          # a task with all five kinds of source
 CONNECTORS = ADDRESS["Airbyte"]["config"]
 RULES = allowed_sources(declared_sources(ADDRESS, API_CONNECTOR))
+WAREHOUSE = [{"kind": "snowflake", "connector": CONNECTORS["snowflake_definition_id"], "settings": {}}]
 DRIVE_FILE = ADDRESS["flat_files"][0]["path"]
 
 # What Terraform would ask for, for each of the task's sources.
@@ -71,6 +72,7 @@ class FakeAirbyte:
     def __init__(self):
         self.sources: dict[str, dict] = {}      # the ones that exist
         self.deleted: dict[str, dict] = {}      # the ones that were deleted, still answered for by id
+        self.destinations: dict[str, dict] = {}
         self.connections: dict[str, dict] = {}
         self.jobs: dict[str, dict] = {}         # job id -> what the public API says about it
         self.job_records: dict[int, object] = {}    # job id -> what the internal API says about it
@@ -136,6 +138,8 @@ class FakeAirbyte:
             if len(parts) == 1:
                 return 200, {"data": list(held.values())}
             return (200, held[parts[1]]) if parts[1] in held else (404, {})
+        if parts[0] == "destinations":
+            return self.answer_destinations(method, parts, query, body)
         if parts[0] != "sources":
             return 404, {}
         if len(parts) == 1 and method == "GET":
@@ -162,6 +166,28 @@ class FakeAirbyte:
             source["configuration"] = configuration if method == "PUT" else {**source["configuration"], **configuration}
         return 200, source
 
+    def answer_destinations(self, method, parts, query, body):
+        if len(parts) == 1 and method == "GET":
+            workspace = dict(pair.split("=") for pair in query.split("&"))["workspaceIds"]
+            return 200, {"data": [d for d in self.destinations.values() if d["workspaceId"] == workspace]}
+        if len(parts) == 1:
+            kind = body["configuration"]["destinationType"]
+            made = {"destinationId": str(uuid.uuid4()), "name": body.get("name", ""), "workspaceId": body["workspaceId"],
+                    "destinationType": kind, "configuration": body["configuration"],
+                    "definitionId": body.get("definitionId") or {"snowflake": CONNECTORS["snowflake_definition_id"]}.get(kind, f"connector-of-{kind}")}
+            self.destinations[made["destinationId"]] = made
+            return 200, made
+        if parts[1] in self.deleted:
+            return 200, self.deleted[parts[1]]
+        if parts[1] not in self.destinations:
+            return 404, {}
+        if method == "DELETE":
+            self.deleted[parts[1]] = self.destinations.pop(parts[1])
+            return 204, {}
+        if method in ("PUT", "PATCH"):
+            self.destinations[parts[1]].update({k: v for k, v in body.items() if k in ("configuration", "definitionId")})
+        return 200, self.destinations[parts[1]]
+
 
 @pytest.fixture
 def airbyte():
@@ -174,7 +200,7 @@ def airbyte():
 def ask(airbyte):
     """Send a request to the gateway the way a rollout would. Returns (status, answer)."""
     gateway = gateway_module.AirbyteGateway(airbyte.url, "admin", "admin-password", WORKSPACE, "127.0.0.1",
-                                            allowed_sources=RULES)
+                                            allowed_sources=RULES, allowed_destinations=WAREHOUSE)
     gateway.start()
     login = "Basic " + base64.b64encode(f"{gateway.user}:{gateway.token}".encode()).decode()
 
@@ -522,3 +548,68 @@ def test_every_rollouts_workspace_gets_the_page():
     script = (REPO_ROOT / "scripts" / "vm" / "start_agent_container.sh").read_text()
     assert 'documentation/*.md "$WORKSPACE/documentation/"' in script
     assert script.index('documentation/*.md "$WORKSPACE/documentation/"') < script.index("docker run -d")
+
+
+# ---------------------------------------------------------------------------
+# What Airbyte may write to: the task's warehouse and nothing else
+# ---------------------------------------------------------------------------
+
+SNOWFLAKE = {"name": "snowflake", "configuration": {"destinationType": "snowflake", "host": "account.snowflakecomputing.com",
+                                                    "database": "ELT_ROLLOUT_AB12CD34", "schema": "address"}}
+
+
+def test_the_warehouse_can_be_made_a_destination_changed_and_read(ask, airbyte):
+    status, made = ask("POST", "destinations", SNOWFLAKE)
+    assert status == 200 and list(airbyte.destinations) == [made["destinationId"]]
+    assert ask("PATCH", f"destinations/{made['destinationId']}", changed(SNOWFLAKE, schema="other"))[0] == 200
+    assert ask("GET", f"destinations/{made['destinationId']}")[0] == 200
+
+
+@pytest.mark.parametrize("kind", ["s3", "mongodb", "postgres", "local-json", "sftp-json"])
+def test_anything_else_airbyte_could_write_to_is_removed_and_the_answer_says_what_is_allowed(kind, ask, airbyte):
+    """Above all the shared sources: there one rollout could leave something for another."""
+    status, said = ask("POST", "destinations", {"name": "elsewhere", "configuration": {"destinationType": kind}})
+    assert status == 403 and "not the task's warehouse" in said["detail"] and "snowflake" in said["detail"]
+    assert airbyte.destinations == {}
+    assert ask.gateway.events[-1]["reason"] == "destination not declared"
+
+
+def test_a_destination_changed_into_something_else_is_removed_and_gone_for_the_rollout(ask, airbyte):
+    _, made = ask("POST", "destinations", SNOWFLAKE)
+    address = f"destinations/{made['destinationId']}"
+    assert ask("PUT", address, {"definitionId": "connector-of-s3", "configuration": {"destinationType": "s3"}})[0] == 403
+    assert airbyte.destinations == {} and ask("GET", address)[0] == 404         # though Airbyte still answers for it
+
+
+def test_without_a_declared_destination_none_is_kept(airbyte):
+    gateway = gateway_module.AirbyteGateway(airbyte.url, "admin", "admin-password", WORKSPACE, "127.0.0.1", allowed_sources=RULES)
+    airbyte.answer_destinations("POST", ["destinations"], "", {"workspaceId": WORKSPACE, **SNOWFLAKE})
+    assert not gateway._was_kept("destinations", next(iter(airbyte.destinations))) and airbyte.destinations == {}
+
+
+# ---------------------------------------------------------------------------
+# A MongoDB address with the rollout's own login in it is still the declared one
+# ---------------------------------------------------------------------------
+
+DECLARED = "mongodb://elt-mongodb:27017/?directConnection=true"
+
+
+def with_address(address: str) -> dict:
+    configuration = MONGODB["configuration"]
+    return {**MONGODB, "configuration": {**configuration, "database_config": {**configuration["database_config"], "connection_string": address}}}
+
+
+@pytest.mark.parametrize("address, kept", [
+    (DECLARED, True),
+    (DECLARED.replace("//", "//rollout_address_ab12cd34:0a1b2c@"), True),
+    ("mongodb://user:word@elsewhere:27017/?directConnection=true", False),
+    ("mongodb://elt-mongodb:27017@elsewhere/?directConnection=true", False),            # the declared host as the "login"
+    ("mongodb://a:b@c:d@elt-mongodb:27017/?directConnection=true", False),              # only one login is taken out
+    (DECLARED.replace("//", "//user:word@") + "&tls=true", False),
+    ("mongodb+srv://user:word@elt-mongodb:27017/?directConnection=true", False),
+])
+def test_only_the_login_may_differ_in_a_mongodb_address_for_the_gateway_and_the_grader_alike(address, kept, ask, airbyte):
+    body = with_address(address)
+    assert (ask("POST", "sources", body)[0] == 200) == kept
+    rule = declared_sources(ADDRESS, API_CONNECTOR)["congress"]
+    assert source_matches(as_saved(body), rule) == kept

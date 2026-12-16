@@ -29,9 +29,9 @@
 # the image is `elt-swe:restricted`, the benchmark's variant with the Terraform
 # provider and dbt-utils already inside (ELT-Bench agents/common/offline-deps.Dockerfile).
 #
-# If the task has tables in Postgres, the rollout gets a login of its own there, which can
-# only read them (source_login.sh); config.yaml names that login and not the admin's. And no
-# rollout starts while the sources themselves are open (source_network.sh).
+# Where the task has tables in Postgres or MongoDB, the rollout gets a login of its own there,
+# which can only read them (source_login.sh, mongo_login.sh), and config.yaml names that login.
+# And no rollout starts while the sources themselves are open (source_network.sh).
 #
 # For debugging by hand only: ELT_OPEN_NETWORK=1 skips the guard (and with it the
 # Airbyte gateway) and that check, and uses the plain image.
@@ -50,10 +50,12 @@ NETWORK="elt-docker_elt_network"
 HERE="$(dirname "${BASH_SOURCE[0]}")"
 
 # 0. The sources must be closed to anything but reading, or no rollout starts: their own
-#    way out of the VM's network, and Postgres's admin login. start_sources.sh sees to both.
+#    way out of the VM's network, Postgres's admin login, and a MongoDB without logins.
+#    start_sources.sh sees to all three.
 if [[ "${ELT_OPEN_NETWORK:-}" != "1" ]]; then
   bash "$HERE/source_network.sh" check
   bash "$HERE/source_login.sh" check-closed
+  bash "$HERE/mongo_login.sh" check-closed
 fi
 
 mkdir -p "$RUN_DIR/logs" "$GUARD_DIR"
@@ -98,20 +100,32 @@ json.dump(request.get("allowed_sources", []), open(sys.argv[2], "w"), indent=1)
 EOF
 chmod 600 "$WORKSPACE/config.yaml"
 
-# 2b. A Postgres login of the rollout's own in place of the admin's, which the benchmark's
-#     config.yaml holds: it can read the task's tables and do nothing else (source_login.sh).
-SOURCE_DATABASE="$("$VENV/bin/python" -c '
+# 2b. Logins of the rollout's own to Postgres and MongoDB, which can read the task's data and do
+#     nothing else (source_login.sh, mongo_login.sh). They take the place of what the benchmark's
+#     config.yaml holds: Postgres's admin, and a MongoDB address without any login.
+database_of() {
+  "$VENV/bin/python" -c '
 import sys, yaml
-print(yaml.safe_load(open(sys.argv[1])).get("postgres", {}).get("config", {}).get("database", ""))' "$WORKSPACE/config.yaml")"
-if [[ -n "$SOURCE_DATABASE" ]]; then
-  SOURCE_LOGIN="$(bash "$HERE/source_login.sh" create "$RUN" "$SOURCE_DATABASE")"
-  SOURCE_LOGIN="$SOURCE_LOGIN" "$VENV/bin/python" - "$WORKSPACE/config.yaml" <<'EOF'
+print(yaml.safe_load(open(sys.argv[1])).get(sys.argv[2], {}).get("config", {}).get("database", ""))' "$WORKSPACE/config.yaml" "$1"
+}
+POSTGRES_DATABASE="$(database_of postgres)"; MONGODB_DATABASE="$(database_of mongodb)"
+POSTGRES_LOGIN=""; MONGODB_LOGIN=""
+[[ -z "$POSTGRES_DATABASE" ]] || POSTGRES_LOGIN="$(bash "$HERE/source_login.sh" create "$RUN" "$POSTGRES_DATABASE")"
+[[ -z "$MONGODB_DATABASE" ]] || MONGODB_LOGIN="$(bash "$HERE/mongo_login.sh" create "$RUN" "$MONGODB_DATABASE")"
+POSTGRES_LOGIN="$POSTGRES_LOGIN" MONGODB_LOGIN="$MONGODB_LOGIN" "$VENV/bin/python" - "$WORKSPACE/config.yaml" <<'EOF'
 import os, sys, yaml
 config = yaml.safe_load(open(sys.argv[1]))
-config["postgres"]["config"]["user"], config["postgres"]["config"]["password"] = os.environ["SOURCE_LOGIN"].split()
+if os.environ["POSTGRES_LOGIN"]:
+    postgres = config["postgres"]["config"]
+    postgres["user"], postgres["password"] = os.environ["POSTGRES_LOGIN"].split()
+if os.environ["MONGODB_LOGIN"]:
+    # In the address itself, so that whoever uses the address as it is written is signed in.
+    mongodb = config["mongodb"]["config"]
+    start, rest = "mongodb://", mongodb["connection_string"]
+    assert rest.startswith(start) and "@" not in rest, "not an address a login can be put into"
+    mongodb["connection_string"] = start + ":".join(os.environ["MONGODB_LOGIN"].split()) + "@" + rest[len(start):]
 yaml.safe_dump(config, open(sys.argv[1], "w"), sort_keys=False)
 EOF
-fi
 
 # 3. Start the guard, which sets up this rollout's Airbyte gateway, works out
 #    what the container may reach, and says how the container has to be started.

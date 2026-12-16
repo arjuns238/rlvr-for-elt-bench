@@ -127,6 +127,10 @@ class Kit(Protocol):
         """What is in the space, read with the grading login: its tables and the marker's rows.
         Compared before and after the other rollout's attempts, so it must be comparable with ==."""
 
+    def rights_of_everybody(self) -> list[str]:
+        """What every login on the account gets by itself, beyond what a rollout is granted, and must not
+        have: somewhere all logins may write, other roles, other compute, a way to outside data or models."""
+
     def airbyte_settings(self, space: Space) -> dict:
         """The settings of an Airbyte destination that writes into this space."""
 
@@ -310,6 +314,11 @@ def check_on_account(destination: Destination, kit: Kit, task: str = "human_reso
                    "the other rollout's space changed during the attempts")
             # Now that it has been refused to the other rollout: the drop statement itself works.
             works("the owner can drop its own table (the statement is right)", lambda: kit.drop(owner_session, owner))
+
+        # ---- what a rollout gets without being granted it
+        rights = kit.rights_of_everybody()
+        record("the account gives every login nothing a rollout must not have", not rights,
+               f"{len(rights)}: " + "; ".join(rights)[:200])
 
         # ---- grading says what it knows, and no more
         hosts = [str(host) for host in destination.allowed_hosts()]

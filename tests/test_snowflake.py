@@ -32,11 +32,16 @@ LOGIN = RolloutLogin("ELT_ROLLOUT_AB12_USER", "Passw0rdOfTheRollout", "ELT_ROLLO
 
 
 class RecordingConnection:
-    """Stands in for a Snowflake connection: keeps every statement, answers with `rows`."""
+    """Stands in for a Snowflake connection: keeps every statement, answers with `rows`. `everybody` is
+    what the account grants every login (privilege, kind, name), and `settings` its account settings."""
+
+    description = [("created_on",), ("privilege",), ("granted_on",), ("name",)]
 
     def __init__(self, rows=()):
         self.statements: list[str] = []
         self.rows = list(rows)
+        self.everybody: list[tuple[str, str, str]] = []
+        self.settings: dict[str, str] = {}
 
     def __enter__(self):
         return self
@@ -52,6 +57,11 @@ class RecordingConnection:
         return self
 
     def fetchall(self):
+        if self.statements[-1] == "show grants to role PUBLIC":
+            return [("today", *grant) for grant in self.everybody]
+        if self.statements[-1].startswith("show parameters like '"):
+            name = self.statements[-1].split("'")[1]
+            return [(name, self.settings.get(name, "true"))]
         return self.rows
 
     def fetchone(self):
@@ -78,7 +88,7 @@ def test_a_rollout_gets_a_database_a_schema_and_a_login_of_its_own(snowflake):
     destination, connection = snowflake
     login = destination.create_rollout_space("elt_rollout_ab12", "human_resources")
     assert login.username == "ELT_ROLLOUT_AB12_USER" and login.role == "ELT_ROLLOUT_AB12_ROLE"
-    said = connection.statements
+    said = [s for s in connection.statements if not s.startswith("show")]       # it first looks at the account's own rights
     assert said[0] == "create or replace database ELT_ROLLOUT_AB12"
     assert said[1] == "create schema ELT_ROLLOUT_AB12.HUMAN_RESOURCES"
     assert any(s.startswith("create or replace user ELT_ROLLOUT_AB12_USER") and f"'{login.password}'" in s for s in said)
@@ -160,6 +170,71 @@ def test_only_the_addresses_sql_clients_need_are_allowed(snowflake):
                                     {"type": "OCSP_CACHE", "host": "ocsp.snowflakecomputing.com"}]),)]
     assert destination.allowed_hosts() == ["ocsp.snowflakecomputing.com", "org-account.snowflakecomputing.com",
                                            "stage.blob.example.net"]
+
+
+# ---------------------------------------------------------------------------
+# What every login on the account gets by itself (scripts/snowflake/lock_down.sql)
+# ---------------------------------------------------------------------------
+
+# As a new account had it on 2026-12-16: what a rollout must not have, and what does no harm.
+NOT_FOR_A_ROLLOUT = [("USE AI FUNCTIONS", "ACCOUNT", "A"), ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.CORTEX_USER"),
+                     ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.COPILOT_USER"), ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.ML_USER"),
+                     ("USAGE", "AI_GATEWAY", "SNOWFLAKE"), ("EXECUTE AGENT TASK", "ACCOUNT", "A"),
+                     ("USAGE", "ROLE", "SNOWFLAKE_LEARNING_ROLE"), ("USAGE", "COMPUTE_POOL", "SYSTEM_COMPUTE_POOL_CPU"),
+                     ("USAGE", "COMPUTE_POOL", "SYSTEM_COMPUTE_POOL_GPU"), ("BIND SERVICE ENDPOINT", "ACCOUNT", "A"),
+                     ("USAGE", "WAREHOUSE", "SYSTEM$STREAMLIT_NOTEBOOK_WH"),
+                     ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.PYPI_REPOSITORY_USER"),
+                     ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.ANACONDA_REPOSITORY_USER")]
+HARMLESS = [("USAGE", "DATABASE", "SNOWFLAKE_SAMPLE_DATA"), ("SELECT", "TABLE", "SNOWFLAKE_SAMPLE_DATA.TPCH_SF1.ORDERS"),
+            ("USAGE", "APPLICATION_ROLE", "SNOWFLAKE.PUBLIC"), ("USAGE", "DATABASE_ROLE", "SNOWFLAKE.CORE_VIEWER"),
+            ("VIEW LINEAGE", "ACCOUNT", "A"), ("MANAGE ACCESS ON CHART ARTIFACTS", "ACCOUNT", "A")]
+
+
+def test_an_account_whose_owner_took_those_rights_back_is_accepted(snowflake):
+    destination, connection = snowflake
+    connection.everybody = HARMLESS
+    assert destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources").username == "ELT_ROLLOUT_AB12_USER"
+
+
+@pytest.mark.parametrize("grant", NOT_FOR_A_ROLLOUT + [("CREATE SCHEMA", "DATABASE", "SHARED"), ("INSERT", "TABLE", "SHARED.X.Y"),
+                                                       ("OWNERSHIP", "SCHEMA", "SHARED.X")], ids=lambda g: f"{g[0]} {g[2]}")
+def test_no_rollout_gets_a_space_while_every_login_has_a_right_like_this(snowflake, grant):
+    from elt_env.snowflake import AccountIsOpen
+    destination, connection = snowflake
+    connection.everybody = HARMLESS + [grant]
+    with pytest.raises(AccountIsOpen, match="lock_down.sql") as stopped:
+        destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources")
+    assert grant[2] in str(stopped.value) and "SAMPLE" not in str(stopped.value)
+    assert not any(statement.startswith("create") for statement in connection.statements)       # nothing was made
+
+
+def test_nor_while_snowflake_may_read_from_any_outside_storage(snowflake):
+    from elt_env.snowflake import AccountIsOpen
+    destination, connection = snowflake
+    connection.settings = {"PREVENT_LOAD_FROM_INLINE_URL": "false"}
+    with pytest.raises(AccountIsOpen, match="PREVENT_LOAD_FROM_INLINE_URL is off"):
+        destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources")
+
+
+def test_an_owner_who_will_not_change_the_account_can_go_on_knowingly(snowflake, monkeypatch, caplog):
+    destination, connection = snowflake
+    connection.everybody = NOT_FOR_A_ROLLOUT
+    monkeypatch.setenv("ELT_ACCEPT_OPEN_ACCOUNT", "1")
+    assert destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources")
+    assert "Going on" in caplog.text and "SNOWFLAKE_LEARNING_ROLE" in caplog.text
+
+
+def test_the_lock_down_takes_back_every_right_the_check_looks_for():
+    """Otherwise an owner could run it and still be refused."""
+    import re
+    from pathlib import Path
+    from elt_env.snowflake import OUTSIDE_STORAGE_SETTINGS
+    text = (Path(__file__).resolve().parents[1] / "scripts" / "snowflake" / "lock_down.sql").read_text().lower()
+    lines = re.findall(r"^    '(.*)',?$", text, re.M)
+    for right, kind, name in NOT_FOR_A_ROLLOUT:
+        wanted = right.lower() if kind == "ACCOUNT" else name.lower()
+        assert any(line.startswith("revoke") and line.endswith("from role public") and wanted in line for line in lines), (right, name)
+    assert [f"alter account set {setting.lower()} = true" for setting in OUTSIDE_STORAGE_SETTINGS] == [l for l in lines if l.startswith("alter")]
 
 
 # ---------------------------------------------------------------------------

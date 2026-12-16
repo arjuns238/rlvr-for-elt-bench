@@ -174,6 +174,12 @@ def _setting(configuration: Any, path: str) -> Any:
     return value
 
 
+def _without_login(value: Any) -> str:
+    """A setting as text, without the rollout's login in front of a MongoDB address: which login is used
+    does not change where the connector reads from. The gateway does the same (`without_login`)."""
+    return re.sub(r"^mongodb://[A-Za-z0-9_]+:[A-Za-z0-9_]+@", "mongodb://", str(value))
+
+
 def source_matches(source: dict | None, rule: dict | None) -> bool:
     """Is an Airbyte source, as Airbyte describes it, the one a rule asks for.
 
@@ -187,7 +193,7 @@ def source_matches(source: dict | None, rule: dict | None) -> bool:
         return False
     configuration = source["configuration"]
     return (source.get("definitionId") == rule["connector"]
-            and all(str(_setting(configuration, path)) == wanted for path, wanted in rule["settings"].items())
+            and all(_without_login(_setting(configuration, path)) == wanted for path, wanted in rule["settings"].items())
             and all(_setting(configuration, path) in (None, wanted) for path, wanted in rule.get("if_set", {}).items()))
 
 

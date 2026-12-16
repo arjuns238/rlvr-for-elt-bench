@@ -8,12 +8,16 @@
 #
 # What it changes about the benchmark's set-up, because a rollout may talk to these
 # containers and the rollout's own network guard does not cover them:
-#   - rollouts get a read-only Postgres login each, and Postgres's admin cannot sign in
-#     over the network once the data is loaded (source_login.sh);
+#   - rollouts get a read-only login each to Postgres and to MongoDB. Postgres's admin
+#     cannot sign in over the network once the data is loaded, and MongoDB, which the
+#     benchmark starts without logins, asks for one (source_login.sh, mongo_login.sh);
 #   - the S3 stand-in offers S3 only, and is not given this VM's Docker (sources.override.yml);
+#     a rollout's web proxy passes only reading requests on to it (read_only_proxy.py);
 #   - the containers can open connections only to each other (source_network.sh).
 # Both doors that loading needs open are closed again however this script ends. It does
 # not run while a rollout exists, because the rollout could use them in the meantime.
+# At the end it records what the sources hold (source_fingerprint.py --as-loaded); every
+# group of rollouts is checked against that record.
 #
 # Only the chosen task's files are unpacked from the 18 GB source archive.
 # Safe to run again: the task's database and bucket are recreated.
@@ -103,7 +107,14 @@ wait_until_ready() {
     tries=$((tries + 1)); [ "$tries" -lt 60 ] || { echo "the REST API did not come up" >&2; return 1; }
     sleep 2
   done
-  echo "Postgres, LocalStack and the REST API answer"
+  tries=0
+  until docker exec elt-mongodb mongosh --quiet --eval 'quit(0)' >/dev/null 2>&1; do
+    tries=$((tries + 1)); [ "$tries" -lt 60 ] || { echo "MongoDB did not come up" >&2; return 1; }
+    sleep 2
+  done
+  bash "$HERE/mongo_login.sh" set-up
+  bash "$HERE/mongo_login.sh" check-closed
+  echo "Postgres, MongoDB, LocalStack and the REST API answer"
 }
 
 load_task() {
@@ -126,7 +137,8 @@ load_mongodb() {
   # MongoDB is not part of the per-task loader: the benchmark fills it for all 100 tasks at once
   # with setup/mongo.py, which reads the list of collections from a file named mongo.jsonl in the
   # folder it is started in. That script is run here unchanged, from a scratch folder whose
-  # mongo.jsonl lists only this task, so only this task's data has to be unpacked.
+  # mongo.jsonl lists only this task, so only this task's data has to be unpacked. It does not
+  # sign in, because the benchmark's MongoDB has no logins; load_mongodb.py does that for it.
   local scratch; scratch="$(mktemp -d)"
   "$VENV/bin/python" - "$SETUP_DIR/mongo.jsonl" "$TASK" "$scratch/mongo.jsonl" <<'EOF'
 import json, sys
@@ -134,7 +146,7 @@ everything, task, target = json.load(open(sys.argv[1])), sys.argv[2], sys.argv[3
 json.dump({task: everything[task]} if task in everything else {}, open(target, "w"))
 print(f"MongoDB collections for {task}: {everything.get(task, 'none')}")
 EOF
-  (cd "$scratch" && "$VENV/bin/python" "$SETUP_DIR/mongo.py" --path "$SETUP_DIR")
+  (cd "$scratch" && "$VENV/bin/python" "$HERE/load_mongodb.py" "$SETUP_DIR/mongo.py" --path "$SETUP_DIR")
   rm -rf "$scratch"
 }
 
@@ -152,8 +164,8 @@ report() {
     echo "$table: $(postgres_ -d "$TASK" -c "select count(*) from \"$table\"") rows"
   done
   echo "--- MongoDB collections in database $TASK"
-  docker exec elt-mongodb mongosh --quiet --eval \
-    "db.getSiblingDB('$TASK').getCollectionNames().forEach(c => print(c + ': ' + db.getSiblingDB('$TASK')[c].countDocuments() + ' documents'))" || true
+  bash "$HERE/mongo_login.sh" admin \
+    "const task = admin.getSiblingDB('$TASK'); task.getCollectionNames().forEach(c => print(c + ': ' + task[c].countDocuments() + ' documents'));" || true
   echo "--- S3 buckets"
   AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_DEFAULT_REGION=us-west-2 \
     aws --endpoint-url=http://localhost:4566 s3 ls --recursive "s3://${TASK//_/-}-bucket" || true
@@ -168,4 +180,5 @@ step "wait for the sources" wait_until_ready
 step "load $TASK" load_task
 step "load $TASK into MongoDB" load_mongodb
 step "let rollouts read $TASK" let_rollouts_read
+step "record what the sources hold" "$VENV/bin/python" "$HERE/source_fingerprint.py" "$TASK" --as-loaded
 step "what is loaded" report

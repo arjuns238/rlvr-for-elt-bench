@@ -59,6 +59,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from agents.common.network_guard import ContainerNetworkGuard  # noqa: E402
 from agents.common.network_policy import build_network_policy  # noqa: E402
 from airbyte_gateway import AirbyteGateway  # noqa: E402
+from read_only_proxy import let_only_read, s3_endpoint  # noqa: E402
 
 # The benchmark's policy builder always adds the address of the model API its
 # own runner calls. A rollout here does not call a model from inside the
@@ -95,9 +96,11 @@ def main() -> None:
         # existed. It is read once. Without it the gateway keeps no source at all.
         allowed_file = guard_dir / "allowed_sources.json"
         allowed_sources = json.loads(allowed_file.read_text()) if allowed_file.is_file() else []
+        # What Airbyte may write to: the warehouse, through the connector the benchmark names for it.
+        allowed_destinations = [{"kind": destination, "connector": airbyte[f"{destination}_definition_id"], "settings": {}}]
         gateway = AirbyteGateway(AIRBYTE_ON_THIS_MACHINE, airbyte["username"], airbyte["password"],
                                  airbyte["workspace_id"], bind_host=bridge_address(),
-                                 allowed_sources=allowed_sources)
+                                 allowed_sources=allowed_sources, allowed_destinations=allowed_destinations)
         gateway.start()
         airbyte["server_url"] = f"http://{gateway.host}:{gateway.port}/api/public/v1/"
         airbyte["username"], airbyte["password"] = gateway.user, gateway.token
@@ -107,7 +110,8 @@ def main() -> None:
         policy = build_network_policy(config_path, destination, runner="claude", model="claude", environ={})
         policy.http_endpoints = [endpoint for endpoint in policy.http_endpoints if tuple(endpoint) != MODEL_API]
         guard = ContainerNetworkGuard(policy, NETWORK, guard_dir / "network_policy.json")
-        guard.start()
+        guard.start()               # answers nobody until the container's address is known (guard.install)
+        let_only_read(guard.proxy, s3_endpoint(config))
     except Exception as error:      # the benchmark's errors are written not to include credentials
         fail(f"could not set up the gateway, the allowed list or the proxy: {type(error).__name__}: {error}")
 

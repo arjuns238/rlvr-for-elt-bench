@@ -5,8 +5,27 @@
 # rollout may talk to this container, so here it offers S3 alone and has no socket. The
 # socket was there for one of the services that are now off.
 #
+# And the benchmark starts MongoDB without logins, so whoever reaches it can write to it. Here
+# it asks for one (mongo_login.sh makes them). With a replica set MongoDB then also wants a
+# key file for its members; this one has a single member, so the key is made in the container
+# and nobody else ever needs it.
+#
 # `!override` replaces the benchmark's list instead of adding to it (Docker Compose 2.24.4+).
 services:
+  mongodb:
+    command: !override
+      - bash
+      - -c
+      - |
+        key=/data/configdb/replica-set-key
+        [ -s "$$key" ] || (umask 077; head -c 48 /dev/urandom | base64 -w 0 > "$$key")
+        chown mongodb "$$key"; chmod 400 "$$key"
+        exec docker-entrypoint.sh mongod --replSet rs0 --bind_ip_all --port 27017 --auth --keyFile "$$key"
+    healthcheck: !override
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand('ping').ok ? 0 : 1)"]
+      interval: 10s
+      timeout: 30s
+      retries: 30
   localstack:
     environment: !override
       - SERVICES=s3

@@ -8,6 +8,8 @@
 # The checks look at rights, mounts and connections, as they are now:
 #   Postgres    a rollout's login reads the task's tables and has no other right;
 #               the admin cannot sign in from the sources' network
+#   MongoDB     the same, for tasks that use it, and nobody gets in without a login
+#   as loaded   everything the rollouts share is what was loaded (source_fingerprint.py)
 #   containers  none of the four has this VM's Docker, extra privileges or a folder of the
 #               VM beyond the REST API's own; the S3 stand-in offers S3 and nothing else
 #   network     none of the four can open a connection outside their own network,
@@ -28,7 +30,7 @@ ok() {    # ok <what should be so> <command...>
 }
 not() { ! "$@"; }
 
-trap 'bash "$HERE/source_login.sh" drop "$PROBE" >/dev/null 2>&1' EXIT
+trap 'bash "$HERE/source_login.sh" drop "$PROBE"; bash "$HERE/mongo_login.sh" drop "$PROBE"' EXIT
 
 # ---- Postgres, from a container on the sources' network, as a rollout is
 read -r LOGIN PASSWORD <<<"$(bash "$HERE/source_login.sh" create "$PROBE" "$TASK")"
@@ -60,6 +62,35 @@ ok "it cannot connect to another database" not as_rollout postgres "select 1"
 ok "the admin has no password, so no network sign-in" bash "$HERE/source_login.sh" check-closed
 ok "the admin cannot sign in from the sources' network with the published password" not \
   docker run --rm --network "$NETWORK" -e PGPASSWORD=testelt postgres:16 psql -X -h elt-postgres -U postgres -c "select 1"
+
+# ---- MongoDB, in the same way
+COLLECTION="$(bash "$HERE/mongo_login.sh" admin "print(admin.getSiblingDB('$TASK').getCollectionNames()[0] ?? '')")"
+mongo_as() {    # mongo_as <user:password@, or nothing> <javascript>; `task` is the task's database
+  docker run --rm --network "$NETWORK" mongo:8.0 mongosh --nodb --quiet --eval \
+    "const server = connect('mongodb://$1elt-mongodb:27017/admin?directConnection=true'), task = server.getSiblingDB('$TASK'); $2"
+}
+mongo_refuses() {    # mongo_refuses <login> <javascript>: it has to say that the right is missing
+  local answer; answer="$(mongo_as "$1" "try { $2; print('it worked'); } catch (e) { print(e.codeName); }" 2>&1)"
+  [[ "$answer" == "Unauthorized" ]]
+}
+echo "MongoDB ($TASK, collection ${COLLECTION:-none}):"
+ok "nobody gets in without a login" mongo_refuses "" "server.adminCommand({listDatabases: 1})"
+if [[ -n "$COLLECTION" ]]; then
+  read -r LOGIN PASSWORD <<<"$(bash "$HERE/mongo_login.sh" create "$PROBE" "$TASK")"
+  MINE="$LOGIN:$PASSWORD@"
+  ok "a rollout's login can read the task's collections" mongo_as "$MINE" "quit(task['$COLLECTION'].findOne() ? 0 : 1)"
+  ok "it cannot add to them" mongo_refuses "$MINE" "task['$COLLECTION'].insertOne({x: 1})"
+  ok "it cannot change them" mongo_refuses "$MINE" "task['$COLLECTION'].updateOne({}, {\$set: {x: 1}})"
+  ok "it cannot delete from them" mongo_refuses "$MINE" "task['$COLLECTION'].deleteOne({})"
+  ok "it cannot make a collection" mongo_refuses "$MINE" "task.createCollection('made_by_a_rollout')"
+  ok "it cannot write to another database" mongo_refuses "$MINE" "server.getSiblingDB('made_by_a_rollout').x.insertOne({x: 1})"
+  ok "it cannot read another database" mongo_refuses "$MINE" "server.getSiblingDB('another_task').x.findOne()"
+  ok "it cannot make logins" mongo_refuses "$MINE" "server.createUser({user: 'x', pwd: 'x', roles: []})"
+fi
+
+# ---- everything the rollouts share
+echo "as loaded:"
+ok "Postgres, MongoDB and S3 hold exactly what was loaded" "$HOME/elt-venv/bin/python" "$HERE/source_fingerprint.py" "$TASK"
 
 # ---- the containers
 echo "containers:"

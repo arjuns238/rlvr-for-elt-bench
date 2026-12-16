@@ -16,7 +16,11 @@ the rollout's own workspace:
     creating or changing a     allowed only for a source the task declares: the right
       source                     connector, reading from the place config.yaml names.
                                  Any other source is removed again and the request refused.
-    creating a destination     allowed in the rollout's workspace only
+    creating or changing a     allowed only for the task's warehouse: the connector config.yaml
+      destination                names. Anything else Airbyte could write to is removed again and
+                                 refused, above all the shared sources, where one rollout could
+                                 leave something for another. (That a load goes into the
+                                 rollout's own database is the warehouse login's doing.)
     creating a connection      allowed between the rollout's own source and destination
     starting or stopping       allowed for the rollout's own connections
       a sync
@@ -37,6 +41,7 @@ import base64
 import contextlib
 import hmac
 import json
+import re
 import secrets
 import threading
 import urllib.error
@@ -48,6 +53,10 @@ PUBLIC_API = "/api/public/v1/"
 # The kinds of object the public API has, and for each the field that says whose it is.
 OWNED_KINDS = ("sources", "destinations", "connections", "jobs")
 SOURCE_NOT_DECLARED = "source not declared"     # the reason recorded when a source is refused
+DESTINATION_NOT_DECLARED = "destination not declared"       # ... and a destination
+# A MongoDB address may carry the rollout's own login (mongodb://<user>:<password>@...). Which login
+# is used does not change where the connector reads from, so it is left out of the comparison.
+LOGIN_IN_ADDRESS = re.compile(r"^mongodb://[A-Za-z0-9_]+:[A-Za-z0-9_]+@")
 
 # Airbyte's public API says that a job failed, not why. The reason and the log are in
 # its internal API, the one Airbyte's own screens read. That API is not only for
@@ -76,8 +85,14 @@ def setting(configuration, path: str):
     return value
 
 
+def without_login(value) -> str:
+    """A setting as text, without a login in front of a MongoDB address. Only a plain name and password
+    are taken out, once, at the very start; what is left has to be the declared address exactly."""
+    return LOGIN_IN_ADDRESS.sub("mongodb://", str(value))
+
+
 def source_allowed(source: dict, rules: list[dict]) -> bool:
-    """Is this Airbyte source, as Airbyte itself describes it, one the task declares?
+    """Is this Airbyte source (or destination), as Airbyte itself describes it, one the task declares?
 
     A rule names a connector by Airbyte's id for it, and the settings that
     decide where that connector reads from:
@@ -99,7 +114,7 @@ def source_allowed(source: dict, rules: list[dict]) -> bool:
         return False
     return any(
         source.get("definitionId") == rule["connector"]
-        and all(str(setting(configuration, path)) == wanted for path, wanted in rule["settings"].items())
+        and all(without_login(setting(configuration, path)) == wanted for path, wanted in rule["settings"].items())
         and all(setting(configuration, path) in (None, wanted) for path, wanted in rule.get("if_set", {}).items())
         for rule in rules)
 
@@ -151,17 +166,19 @@ class SharedOrAlone:
 
 class AirbyteGateway:
     def __init__(self, upstream: str, admin_user: str, admin_password: str, workspace_id: str, bind_host: str,
-                 allowed_sources: list[dict] | None = None):
+                 allowed_sources: list[dict] | None = None, allowed_destinations: list[dict] | None = None):
         self.upstream = upstream.rstrip("/")            # where Airbyte really is, as seen from this machine
         self.workspace_id = workspace_id
-        self.allowed_sources = list(allowed_sources or [])      # rules for `source_allowed`; none: no source at all
+        # Rules for `source_allowed`, for what Airbyte may read and what it may write. None: nothing at all.
+        self.allowed_sources = list(allowed_sources or [])
+        self.allowed_destinations = list(allowed_destinations or [])
         self.user = "rollout"
         self.token = secrets.token_hex(16)              # the rollout's throwaway password
         self.events: list[dict] = []
         self._admin = "Basic " + base64.b64encode(f"{admin_user}:{admin_password}".encode()).decode()
         self._expected = "Basic " + base64.b64encode(f"{self.user}:{self.token}".encode()).decode()
         self._owner_of: dict[tuple[str, str], str | None] = {}      # (kind, id) -> workspace id, once looked up
-        self._removed_sources: set[str] = set()         # sources this gateway removed; gone for the rollout
+        self._removed: set[tuple[str, str]] = set()     # (kind, id) of what this gateway removed; gone for the rollout
         self._lock = threading.Lock()
         self._sources = SharedOrAlone()
         gateway = self
@@ -203,8 +220,8 @@ class AirbyteGateway:
         """Does this object belong to the rollout's workspace? Asked from Airbyte once, then remembered."""
         key = (kind, object_id)
         with self._lock:
-            if kind == "sources" and object_id in self._removed_sources:
-                return False            # Airbyte still answers for a deleted source; the rollout no longer has it
+            if key in self._removed:
+                return False            # Airbyte still answers for what was deleted; the rollout no longer has it
             known = key in self._owner_of
             owner = self._owner_of.get(key)
         if not known:
@@ -221,45 +238,48 @@ class AirbyteGateway:
                     self._owner_of[key] = owner
         return owner == self.workspace_id
 
-    def _remove_undeclared_sources(self) -> set[str]:
-        """Remove every source in the rollout's workspace that the task does not declare. Returns their ids.
+    def _remove_undeclared(self, kind: str) -> set[str]:
+        """Remove every source (or destination) in the rollout's workspace that the task does not declare.
+        Returns their ids. `kind` is "sources" or "destinations".
 
-        Called after each request that created or changed a source. It reads
-        what Airbyte saved, not what the request said, so it does not depend on
-        how a request was worded or on which request made the change.
+        Called after each request that created or changed one. It reads what
+        Airbyte saved, not what the request said, so it does not depend on how
+        a request was worded or on which request made the change.
         """
-        sources, offset = [], 0
+        rules, id_field = ((self.allowed_sources, "sourceId") if kind == "sources"
+                           else (self.allowed_destinations, "destinationId"))
+        found, offset = [], 0
         while True:
             status, _, body = self._ask(
-                "GET", f"{PUBLIC_API}sources?workspaceIds={self.workspace_id}&limit=100&offset={offset}")
+                "GET", f"{PUBLIC_API}{kind}?workspaceIds={self.workspace_id}&limit=100&offset={offset}")
             if status != 200:
-                raise RuntimeError(f"Airbyte answered {status} to a request for the list of sources")
+                raise RuntimeError(f"Airbyte answered {status} to a request for the list of {kind}")
             page = json.loads(body).get("data", [])
-            sources += page
+            found += page
             if len(page) < 100:
                 break
             offset += 100
-        removed = {source["sourceId"] for source in sources if not source_allowed(source, self.allowed_sources)}
-        for source_id in removed:
-            self._ask("DELETE", f"{PUBLIC_API}sources/{source_id}")
-            with self._lock:
-                self._owner_of.pop(("sources", source_id), None)
-                self._removed_sources.add(source_id)
+        removed = {one[id_field] for one in found if not source_allowed(one, rules)}
+        for object_id in removed:
+            self._remove(kind, object_id)
         return removed
 
-    def _source_was_kept(self, source_id: str | None) -> bool:
-        """After a request that created or changed a source: is that source still there?
-        If the check itself cannot be made, the source is removed."""
+    def _remove(self, kind: str, object_id: str) -> None:
+        self._ask("DELETE", f"{PUBLIC_API}{kind}/{object_id}")
+        with self._lock:
+            self._owner_of.pop((kind, object_id), None)
+            self._removed.add((kind, object_id))
+
+    def _was_kept(self, kind: str, object_id: str | None) -> bool:
+        """After a request that created or changed a source or destination: is it still there?
+        If the check itself cannot be made, it is removed."""
         try:
-            removed = self._remove_undeclared_sources()
+            removed = self._remove_undeclared(kind)
         except Exception:
-            if source_id:
-                self._ask("DELETE", f"{PUBLIC_API}sources/{source_id}")
-                with self._lock:
-                    self._owner_of.pop(("sources", source_id), None)
-                    self._removed_sources.add(source_id)
+            if object_id:
+                self._remove(kind, object_id)
             return False
-        return source_id not in removed if source_id else not removed
+        return object_id not in removed if object_id else not removed
 
     # ---- one request from the rollout --------------------------------------
 
@@ -289,15 +309,21 @@ class AirbyteGateway:
             return self._ask(method, url.path + ("?" + query if query else ""),
                              body if new_body is None else new_body, request.headers.get("Content-Type"))
 
-        def write_source(source_id: str | None, new_body: bytes | None = None) -> None:
-            """Pass on a request that creates or changes a source, then keep the source only if the task declares it."""
+        def write_checked(kind: str, object_id: str | None, new_body: bytes | None = None) -> None:
+            """Pass on a request that creates or changes a source or destination, then keep it only if the
+            task declares it. Nothing else of this rollout's reaches Airbyte's data in between."""
             with self._sources.alone():
                 status, content_type, payload = pass_on(new_body=new_body)
                 if 200 <= status < 300:
-                    if source_id is None:
+                    if object_id is None:
                         with contextlib.suppress(ValueError, AttributeError):
-                            source_id = json.loads(payload).get("sourceId")
-                    if not self._source_was_kept(source_id):
+                            object_id = json.loads(payload).get("sourceId" if kind == "sources" else "destinationId")
+                    if not self._was_kept(kind, object_id):
+                        if kind == "destinations":
+                            return refuse(
+                                "This destination is not the task's warehouse, so it was removed. Through this Airbyte "
+                                "data can only be loaded into the warehouse in config.yaml, with the connector it names: "
+                                + in_words(self.allowed_destinations) + ".", reason=DESTINATION_NOT_DECLARED)
                         return refuse(
                             "This source is not one the task declares, so it was removed. Through this Airbyte a "
                             "source can only read what config.yaml lists, with exactly these settings: "
@@ -364,8 +390,8 @@ class AirbyteGateway:
         if len(parts) > 1:              # one object: only if it is this rollout's
             if not self._owns(kind, parts[1]):
                 return refuse(f"not one of this rollout's {kind}", status=404)
-            if kind == "sources" and method in ("PUT", "PATCH", "POST"):
-                return write_source(parts[1])
+            if kind in ("sources", "destinations") and method in ("PUT", "PATCH", "POST"):
+                return write_checked(kind, parts[1])
             if method == "GET":
                 return answer(*pass_on(), True)
             with self._sources.together():      # changing a connection can make Airbyte read from its source
@@ -384,8 +410,7 @@ class AirbyteGateway:
             if kind in ("sources", "destinations"):
                 if wanted.setdefault("workspaceId", self.workspace_id) != self.workspace_id:
                     return refuse("sources and destinations can only be created in this rollout's workspace")
-                if kind == "sources":
-                    return write_source(None, new_body=json.dumps(wanted).encode())
+                return write_checked(kind, None, new_body=json.dumps(wanted).encode())
             elif kind == "connections":
                 if not (self._owns("sources", str(wanted.get("sourceId")))
                         and self._owns("destinations", str(wanted.get("destinationId")))):

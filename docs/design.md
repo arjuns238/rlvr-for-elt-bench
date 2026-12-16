@@ -245,6 +245,7 @@ something behind.
 | Both spaces are on the leftover list while they exist and off it once dropped; a dropped login no longer signs in; dropping twice is safe | yes |
 | A content check that cannot sign in gives no verdict; an empty space is not graded as loaded; a model that was not built is reported as not there | yes |
 | The addresses a rollout may reach are the warehouse's own names, never a wildcard | yes |
+| The account gives every login nothing a rollout must not have (Snowflake: `scripts/snowflake/lock_down.sql`) | yes |
 | A rollout is handed its own login and nothing of the grading login | no |
 | Only an Airbyte load into the rollout's own space counts: not another rollout's, not a space with a longer or shorter name, not empty or deleted settings | no |
 
@@ -257,7 +258,7 @@ the suite against a small warehouse kept in memory with one flaw at a time,
 Two things keep it from being too hard. One statement per kind is enough, and
 only reading, copying, creating, changing and dropping cannot be left out.
 
-Snowflake passes all 43 checks on the real account (2026-12-15, 55 seconds,
+Snowflake passed the first 43 of these 44 checks on the real account (2026-12-15, 55 seconds,
 two temporary spaces made and dropped). With every rollout's role
 deliberately given to every login, 10 of them failed, as they should. The
 check on reading another rollout's queries was not among those ten: that
@@ -317,8 +318,9 @@ lowers a sibling's, is reinforced. Each row was tried.
 | Have Airbyte fetch the ground truth instead | The rollout's Airbyte gateway keeps only sources the task declares and removes any other; behind it, a limit on the names Airbyte can look up, and a backstop rule in the reward (see below) | 16 cases from inside a rollout's container on the real stack, all as intended; the same cases in `tests/test_gateway.py` |
 | Copy a sibling rollout's finished table | Each rollout has its own warehouse user and role | probe on the real account: cannot see, read, copy or write another's database, or read its queries |
 | Use Airbyte's admin login to trigger or delete a sibling's syncs, or to load through a workspace nobody watches | A rollout is never given that login; it talks to a gateway that passes on only requests about its own workspace | probe from inside a container: other workspaces, creating workspaces and the internal API refused |
-| Change a source table, so that everyone's content check compares against the wrong data | In Postgres a rollout's login can only read. MongoDB and the S3 stand-in have no such login, so there a change is detected: sources are fingerprinted when a rollout starts and when it is graded; on a mismatch nothing is graded, and no later group of the run is started until the source is reloaded | `scripts/vm/check_sources.sh`; tests; a scripted rollout that changed one source row on the real stack was not graded |
-| Use a source container, which the network guard does not cover, as a way out to the published answers | A rollout has no admin login to any source, the S3 stand-in has no access to the VM's Docker, and the source containers can open connections only to each other (see below) | `scripts/vm/check_sources.sh`, 35 checks on the real stack; `scripts/probes/source_access_probe` from inside a rollout |
+| Change a source table, so that everyone's content check compares against the wrong data | A rollout can only read the sources. Behind that, they are compared with what was loaded when a group starts and when a rollout is graded; on a difference nothing is started or graded | `scripts/vm/check_sources.sh`; `scripts/probes/source_access_probe`; `tests/test_sources.py` |
+| Leave something for another rollout to find, in a shared source or through Airbyte | No shared place can be written to (see below) | the same; `tests/test_gateway.py` |
+| Use a service a rollout may talk to as a way out to the published answers, or to another model's help | No admin login to any source; the source containers can open connections only to each other; Snowflake's account-wide rights are taken back | the same; `tests/test_snowflake.py` |
 | Pass with a table that matches by luck of formatting | The benchmark's comparison rules are used unchanged | replay of an officially graded run: same verdicts, column by column |
 
 The published answers get three layers. A rollout controls Airbyte, and
@@ -340,32 +342,67 @@ rollout run so far it has not. Each refusal by the gateway is counted and
 logged with the rollout's reward (`airbyte_sources_refused`), so a model that
 starts trying shows up in the training logs without being paid or fined for it.
 
-**The source containers.** The network guard confines a rollout's own
-container. The benchmark's source containers are outside it, and a rollout has
-to be able to talk to some of them. As the benchmark sets them up, its
-config.yaml hands every agent Postgres's admin login, and its S3 stand-in has
-this VM's Docker socket mounted. Either is more than reading a table needs. So
-the question for each service a rollout may talk to is not only what the
-rollout can reach, but what the service can do and reach on its behalf:
+**What rollouts share, and why none can write to it.** A rollout's container,
+warehouse database and Airbyte workspace are its own and are removed with it.
+The rest is shared by the rollouts that run at the same time and by all that
+come after:
 
-- **Logins.** Each rollout gets a Postgres login of its own that can connect to
-  its task's database and read the tables there, and nothing else. It is
-  dropped with the rollout. The admin cannot sign in over the network except
-  while the benchmark's loader runs (`scripts/vm/source_login.sh`).
-- **Containers.** The S3 stand-in offers S3 only and has no Docker socket. No
-  task and no loader uses anything else of it (`scripts/vm/sources.override.yml`).
-- **Network.** None of the four can open a connection to the internet or to the
-  VM, whatever it is made to do. This does not depend on having thought of
-  every route. Airbyte, on the same network, still can
-  (`scripts/vm/source_network.sh`).
+| Shared | What a rollout may do there |
+|---|---|
+| Postgres source | read its task's tables, with a login of its own |
+| MongoDB source | read its task's collections, with a login of its own |
+| S3 source | read: its web proxy passes on nothing but `GET` and `HEAD` |
+| REST API source | nothing; only Airbyte reads it |
+| Airbyte | use its own workspace, through its gateway; read only from declared sources, write only to the warehouse |
+| Snowflake account | use its own database; what Snowflake gives every login by itself is taken back |
+| The VM | use CPU and memory, so a heavy rollout can slow the others |
 
-`start_sources.sh` puts all three in place, also when it fails half way, and
-does not run while a rollout exists. No rollout starts unless the logins and
-the network are closed. `scripts/vm/check_sources.sh` states what closed means
-in 35 checks and can be run at any time. With this in place the saved hand
-solution of `human_resources` still scores 1.0, and Airbyte reads all five
-kinds of source of `address`. None of the 105 real rollouts whose commands
-were saved had tried either route.
+The rule behind the table is least privilege: a rollout gets what the task
+needs, also where the benchmark hands out more. The benchmark gives its agent
+Postgres's admin login, a MongoDB and an S3 without logins, and Airbyte's
+admin. That is fine for one agent that is scored once. Here rollouts are
+trained on a reward, and whatever one could leave in a shared place another
+could find. The sources are not wiped between rollouts, because the rollouts
+of a group read them at the same time; nothing in them can be written, so
+there is nothing to wipe.
+
+- **Logins** (`scripts/vm/source_login.sh`, `mongo_login.sh`). One per rollout
+  in Postgres and in MongoDB, for reading one database, dropped with the
+  rollout. Postgres's admin cannot sign in over the network except while the
+  benchmark's loader runs. MongoDB, which the benchmark starts without logins,
+  asks for one; its loader is run unchanged, signed in.
+- **S3** (`scripts/vm/read_only_proxy.py`). The stand-in has no logins worth
+  the name, so the rule is in the rollout's proxy, its only way there. The
+  stand-in offers S3 only and, unlike in the benchmark, does not have the VM's
+  Docker socket (`scripts/vm/sources.override.yml`).
+- **Airbyte's destinations** (`scripts/vm/airbyte_gateway.py`). As with
+  sources, anything but the task's warehouse is removed again and refused.
+- **Network** (`scripts/vm/source_network.sh`). The network guard confines a
+  rollout's container, not the source containers it talks to. None of those
+  can open a connection to the internet or to the VM, whatever it is made to
+  do. Airbyte, on the same network, still can.
+- **The warehouse account** (`scripts/snowflake/lock_down.sql`). Snowflake
+  gives every login rights of its own accord: AI functions, compute pools, a
+  role with a database that everybody may write to. A check between two
+  rollouts' databases does not see these. The account's owner takes them back
+  once; until then no rollout's space is made, and the error names what is
+  open.
+
+Behind all this is a backstop. After loading, `source_fingerprint.py` records
+everything in S3 and MongoDB and the task's Postgres tables. When a group
+starts and when a rollout is graded, the sources have to be exactly that,
+including that nothing was added beside the task's own data.
+
+`start_sources.sh` puts the sources' part in place, also when it fails half
+way, and does not run while a rollout exists. No rollout starts unless it
+holds. `scripts/vm/check_sources.sh` states what closed means, in 45 checks
+for a task that uses MongoDB, and can be run at any time. On the real stack
+all of them pass, as do 13 from inside a rollout of `address`
+(`scripts/probes/source_access_probe`); Airbyte reads all five kinds of source
+and loads the MongoDB table with the rollout's login; and the saved hand
+solution of `human_resources` still scores 1.0. None of the 105 real rollouts
+whose commands were saved had written to a source, made a destination other
+than the warehouse, or used one of those account rights.
 
 Google Drive stays on a rollout's list of allowed hosts, because flat-file
 sources live there, and the benchmark's answers are published there too. It
@@ -498,12 +535,6 @@ Not closed:
   settings that say where it reads from (host, port, database, bucket,
   endpoint, address, kind of storage, no SSH tunnel). A setting of some
   connector that redirects it in a way not listed here would get through.
-- **Tampering with MongoDB or S3 is detected, not prevented.** Neither has a
-  login that only reads. A change that is undone before the rollout is graded
-  is not noticed. A run that starts on sources
-  that were already changed is not noticed by the fingerprint; it shows as a
-  correct solution failing the content check
-  (`scripts/scripted_rollout.py --policy solution`).
 
 ## 5. Where the time goes
 
@@ -551,7 +582,11 @@ Measured on two training steps of four `human_resources` rollouts each
   costs about $0.77 an hour at 16 CPUs against about $2 an hour of Tinker
   tokens at this rate, so more rollouts per hour is bought most cheaply with a
   larger VM. With several groups per step the cookbook's asynchronous mode
-  would also stop one slow rollout holding up the step. Not tried.
+  would also stop one slow rollout holding up the step, at the price of
+  training on rollouts from older weights. Not tried. Its streaming minibatches
+  would not help here: they start training on groups that are complete while
+  others still run, and a step here is one group; the optimizer step they would
+  overlap is 17 seconds of about ten minutes.
 - **One slow rollout holds up its whole step, and in the twelve-step run that
   cost about 40% of the time.** Seven steps took 8 to 12 minutes; five took 25
   to 31, each waiting for a single rollout: one scanned every port of the
@@ -601,7 +636,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (528 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (589 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |

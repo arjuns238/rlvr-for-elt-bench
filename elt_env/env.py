@@ -408,7 +408,9 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
             "airbyte_syncs_failed": float(sum(job.get("jobType") == "sync" and job.get("status") == "failed"
                                               for job in evidence.get("jobs", []))),
             # How often the gateway refused to keep a source the task does not declare. Logged, not rewarded.
-            "airbyte_sources_refused": float(await self._sources_refused(rollout)),
+            "airbyte_sources_refused": float(await self._refused(rollout, "source not declared")),
+            # ... and to let Airbyte write to anything but the task's warehouse.
+            "airbyte_destinations_refused": float(await self._refused(rollout, "destination not declared")),
             # Where the environment's own time went for this rollout: setting it up, and this grading.
             **rollout.seconds, **watch.seconds,
         }
@@ -423,21 +425,25 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         return result
 
     async def _source_fingerprint(self) -> str:
-        """A fingerprint of the task's source data as it is right now (scripts/vm/source_fingerprint.py)."""
+        """A fingerprint of the task's source data as it is right now (scripts/vm/source_fingerprint.py).
+        The script compares it with what was loaded, for everything the rollouts share, and says so
+        with exit code 3 if anything was changed, added or removed since."""
         result = await self.host.run(
             ["elt-venv/bin/python", f"{self.host_scripts}/source_fingerprint.py", self.task], timeout=120)
+        if result.exit_code == 3:
+            raise SourcesChanged(f"{self.task}: {result.stderr.strip()[-400:]}")
         if result.exit_code != 0:
             raise GradingFailed(f"could not fingerprint the sources of {self.task}: {result.stderr.strip()[-200:]}")
         return result.stdout.strip()
 
-    async def _sources_refused(self, rollout: Rollout) -> int:
-        """How many times the rollout's Airbyte gateway refused a source (scripts/vm/airbyte_gateway.py).
+    async def _refused(self, rollout: Rollout, reason: str) -> int:
+        """How many times the rollout's Airbyte gateway refused something for `reason` (scripts/vm/airbyte_gateway.py).
         The guard writes its record every few seconds, so a refusal in the last moments can be missing."""
         if not self.restricted_network:
             return 0
         record = await self.host.run(["cat", f"rollouts/{rollout.rollout_id}/guard/airbyte_requests.json"], timeout=60)
         with contextlib.suppress(ValueError, AttributeError):
-            return sum(event.get("reason") == "source not declared" for event in json.loads(record.stdout)["requests"])
+            return sum(event.get("reason") == reason for event in json.loads(record.stdout)["requests"])
         return 0
 
     async def _save_network_record(self, rollout: Rollout) -> None:

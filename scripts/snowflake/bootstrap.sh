@@ -54,3 +54,7 @@ grant role ELT_HARNESS_ROLE to user ELT_HARNESS;
 -- Shows one row if this worked.
 show users like 'ELT_HARNESS';
 SQL
+
+# The second half of the same paste: rights that Snowflake gives every login by itself.
+echo
+cat "$REPO_ROOT/scripts/snowflake/lock_down.sql"
