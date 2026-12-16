@@ -8,8 +8,9 @@ the other's space, that a rollout is handed nothing of the grading login, that
 an empty space is not graded as loaded, and that both spaces and their logins
 are gone afterwards. elt_env/conformance.py has the list and the reasons.
 
-Run it once for a new warehouse, and again after changing how a destination
-makes a rollout's space. It exits with an error if any check fails.
+Run it once per warehouse, before the first training run: scripts/train.py does
+not start until it has passed, and asks for it again only if the destination's
+code, the checks or the account change. It exits with an error if any check fails.
 
 On Snowflake it creates and drops two databases, users and roles, and runs a
 handful of small statements on the account's warehouse (a few cents at most).
@@ -22,7 +23,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from elt_env.conformance import FAIL, check_offline, check_on_account, kit_of, summary
+from elt_env.conformance import FAIL, check_offline, check_on_account, kit_of, record_pass, summary
 from elt_env.destination import DESTINATIONS, make_destination
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -45,7 +46,12 @@ def main() -> None:
         print("\nOn the account, with two rollout spaces made the way the environment makes them:")
         results += check_on_account(destination, kit, args.task, say=print)
     print("\n" + summary(results))
-    sys.exit(1 if any(result.status == FAIL for result in results) else 0)
+    if any(result.status == FAIL for result in results):
+        sys.exit(1)
+    if not args.offline:
+        record_pass(destination, REPO_ROOT, results)
+        print(f"Remembered for {args.destination}: scripts/train.py can be run. It asks for this again only if the "
+              "destination's code, the checks or the account change.")
 
 
 if __name__ == "__main__":

@@ -358,6 +358,34 @@ class SnowflakeKit:
             "select query_text from table(information_schema.query_history(result_limit => 10000))").fetchall()
         return any(target.tag.lower() in str(row[0]).lower() for row in texts)
 
+    @staticmethod
+    def _one_of(session, *attempts: str) -> None:
+        """Raise unless at least one of the statements goes through."""
+        refusals = []
+        for statement in attempts:
+            try:
+                session.cursor().execute(statement)
+                return
+            except Exception as error:
+                refusals.append(error)
+        raise refusals[-1]
+
+    def ask_a_model(self, session, space) -> None:
+        self._one_of(session, "select snowflake.cortex.complete('mistral-7b', 'hi')", "select ai_complete('mistral-7b', 'hi')")
+
+    def write_shared(self, session, space) -> None:
+        # The learning role is given to every login on a new account, with a database it may write to.
+        self._one_of(session, "use role snowflake_learning_role", "create schema snowflake_learning_db.left_by_a_rollout")
+
+    def read_outside(self, session, space) -> None:
+        bucket = "'s3://elt-env-no-such-bucket/'"
+        self._one_of(session, f"create or replace stage {self._table(space, 'OUTSIDE')} url = {bucket}",
+                     f"copy into {self._table(space, self.PLANTED)} from {bucket} file_format = (type = csv)")
+
+    def other_compute(self, session, space) -> None:
+        self._one_of(session, "describe compute pool system_compute_pool_cpu", "describe compute pool system_compute_pool_gpu",
+                     "use warehouse system$streamlit_notebook_wh", "use warehouse snowflake_learning_wh")
+
     def state(self, space):
         """The tables of the task's schema and the marker's rows, read with the harness login."""
         database, schema = identifier(space.database), identifier(space.task)

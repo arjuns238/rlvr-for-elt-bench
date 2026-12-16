@@ -51,6 +51,7 @@ from tinker_cookbook.rl import train
 from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy
 
 from elt_env.airbyte import AirbyteOnHost
+from elt_env.conformance import NotChecked, require_pass
 from elt_env.dataset import EltDatasetBuilder
 from elt_env.destination import DESTINATIONS, ground_truth_dir, make_destination
 from elt_env.env import EltEnvGroupBuilder
@@ -206,6 +207,10 @@ async def main() -> None:
     else:
         host = DockerHost(ssh_target=args.host)
         destination = make_destination(args.destination, REPO_ROOT)
+        try:
+            require_pass(destination, REPO_ROOT)        # once per warehouse: a model learns whatever a hole in it allows
+        except NotChecked as missing:
+            raise SystemExit(str(missing)) from None
         airbyte = AirbyteOnHost(host)
         ground_truth = ground_truth_dir(destination.name, REPO_ROOT)
 

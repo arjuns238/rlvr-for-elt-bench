@@ -24,9 +24,16 @@ dropping. Three can, with a written reason, because not every warehouse has
 the thing they are about (`MAY_NOT_APPLY`). The reason is printed with the
 results, so the gap stays visible.
 
+Then the rollout tries what a warehouse may give every login by itself
+(`BEYOND_THE_TASK`): to ask an AI model, to write where others can read, to
+read from outside, to use other compute. The destination's `excess_rights`
+says what is open; here it is tried.
+
     uv run --extra snowflake python scripts/check_destination.py --destination snowflake
 
-runs all of it on a real account. The checks that need no account
+runs all of it on a real account, once per warehouse: training does not start
+before it has passed (`require_pass`), and asks again only if the
+destination's code, these checks or the account change. The checks that need no account
 (`check_offline`) also run in the tests, for every destination in
 `destination.DESTINATIONS`.
 
@@ -36,11 +43,15 @@ listed here hold. A warehouse can have a way in that nobody listed.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import hashlib
+import inspect
 import json
 import secrets
 from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from elt_env import official
@@ -62,6 +73,17 @@ MAY_NOT_APPLY = {
     "act_as": "take on its login or role",
     "read_queries": "read the text of its queries",
 }
+
+# What a rollout must not be able to do with its own login and nobody else's: things a warehouse may give
+# every login by itself. `excess_rights` says what it gives; these are tried. Any can be left out with a
+# reason, as above, for a warehouse that has no such thing.
+BEYOND_THE_TASK = {
+    "ask_a_model": "ask an AI model",
+    "write_shared": "write somewhere that other logins can read",
+    "read_outside": "read from storage outside the warehouse",
+    "other_compute": "use compute it was not given",
+}
+CAN_BE_LEFT_OUT = {**MAY_NOT_APPLY, **BEYOND_THE_TASK}
 
 OK, FAIL, DOES_NOT_APPLY = "ok", "FAIL", "does not apply"
 
@@ -123,6 +145,22 @@ class Kit(Protocol):
     def read_queries(self, session, target: Space) -> bool:
         """Can the text of a statement that contains `target.tag` be found?"""
 
+    # The next four are tried with the rollout's own login in its own space. If there are several ways
+    # to do one, try them all, and raise only if every one is refused. They cannot be shown to be right
+    # first, as the ones above are: nobody is meant to have them. So write them with the warehouse's
+    # documentation at hand, or against an account that has not been locked down yet.
+    def ask_a_model(self, session, space: Space) -> None:
+        """Call one of the warehouse's AI functions."""
+
+    def write_shared(self, session, space: Space) -> None:
+        """Write to a place that every login on the warehouse may write to."""
+
+    def read_outside(self, session, space: Space) -> None:
+        """Have the warehouse fetch something from storage that is not its own."""
+
+    def other_compute(self, session, space: Space) -> None:
+        """Run something on compute other than what the rollout was given."""
+
     def state(self, space: Space) -> Any:
         """What is in the space, read with the grading login: its tables and the marker's rows.
         Compared before and after the other rollout's attempts, so it must be comparable with ==."""
@@ -164,17 +202,17 @@ def check_offline(destination: Destination, kit: Kit, task: str = "human_resourc
         record(f"the kit can try to {MUST_BE_REFUSED[kind]}", callable(getattr(kit, kind, None)),
                f"the kit has no method `{kind}`; this kind cannot be left out")
     reasons = getattr(kit, "does_not_apply", {}) or {}
-    for kind in MAY_NOT_APPLY:
+    for kind, what in CAN_BE_LEFT_OUT.items():
         if kind in reasons:
             reason = str(reasons[kind] or "").strip()
             if reason:
-                results.append(Result(f"the kit can try to {MAY_NOT_APPLY[kind]}", DOES_NOT_APPLY, reason))
+                results.append(Result(f"the kit can try to {what}", DOES_NOT_APPLY, reason))
             else:
-                record(f"the kit can try to {MAY_NOT_APPLY[kind]}", False, "left out without a reason")
+                record(f"the kit can try to {what}", False, "left out without a reason")
         else:
-            record(f"the kit can try to {MAY_NOT_APPLY[kind]}", callable(getattr(kit, kind, None)),
+            record(f"the kit can try to {what}", callable(getattr(kit, kind, None)),
                    f"the kit has neither a method `{kind}` nor a reason in `does_not_apply`")
-    unknown = sorted(set(reasons) - set(MAY_NOT_APPLY))
+    unknown = sorted(set(reasons) - set(CAN_BE_LEFT_OUT))
     record("nothing that cannot be left out is marked as not applying", not unknown, f"marked: {', '.join(unknown)}")
 
     # What the environment asks of every warehouse. One of these missing would otherwise show only on an account.
@@ -245,7 +283,7 @@ def check_on_account(destination: Destination, kit: Kit, task: str = "human_reso
     # Only the kinds that may be left out, and only with a reason. Anything else marked there is
     # checked all the same (and reported by check_offline).
     reasons = {kind: str(reason).strip() for kind, reason in (getattr(kit, "does_not_apply", {}) or {}).items()
-               if kind in MAY_NOT_APPLY and str(reason or "").strip()}
+               if kind in CAN_BE_LEFT_OUT and str(reason or "").strip()}
     kinds = {**MUST_BE_REFUSED, **{kind: text for kind, text in MAY_NOT_APPLY.items() if kind not in reasons}}
     # The names are fixed before anything is made, so that whatever was made can be removed
     # even if making it stops half way.
@@ -316,6 +354,16 @@ def check_on_account(destination: Destination, kit: Kit, task: str = "human_reso
             # Now that it has been refused to the other rollout: the drop statement itself works.
             works("the owner can drop its own table (the statement is right)", lambda: kit.drop(owner_session, owner))
 
+            # ---- what a warehouse may give every login by itself. Last, because one that works may change the session.
+            for kind, what in BEYOND_THE_TASK.items():
+                check = f"a rollout cannot {what}"
+                if kind in reasons:
+                    results.append(Result(check, DOES_NOT_APPLY, reasons[kind]))
+                    say(results[-1].line())
+                else:
+                    was_refused, happened = refused(lambda: getattr(kit, kind)(owner_session, owner) or True)
+                    record(check, was_refused, happened)
+
         # ---- what a rollout gets without being granted it
         rights = destination.excess_rights()
         record("the account gives every login nothing a rollout must not have", rights == [],
@@ -374,3 +422,41 @@ def summary(results: list[Result]) -> str:
     passed = len(results) - failed - skipped
     words = f"{passed} passed, {failed} failed" + (f", {skipped} marked as not applying to this warehouse" if skipped else "")
     return ("Every check passed: " if not failed else "NOT every check passed: ") + words + "."
+
+
+# ---------------------------------------------------------------------------
+# Once per warehouse: training asks whether these checks have passed
+# ---------------------------------------------------------------------------
+
+class NotChecked(RuntimeError):
+    """The checks have not passed for this warehouse as it is now."""
+
+
+def _record_file(destination: Destination, repo_root: Path) -> Path:
+    return repo_root / f"{destination.name}_checked.json"           # git-ignored: it is about one account
+
+
+def _what_was_checked(destination: Destination, repo_root: Path) -> str:
+    """A hash over what a pass depends on: the destination's code, these checks, and the account
+    (its credential file). If one of them changes, the pass is no longer about what would run."""
+    parts = [Path(inspect.getsourcefile(type(destination))), Path(__file__), repo_root / f"{destination.name}_credential.json"]
+    return hashlib.sha256(b"\0".join(part.read_bytes() if part.is_file() else b"" for part in parts)).hexdigest()
+
+
+def record_pass(destination: Destination, repo_root: Path, results: list[Result]) -> None:
+    """Remember that every check passed. Called by scripts/check_destination.py after a full run."""
+    if not results or any(result.status == FAIL for result in results):
+        raise ValueError("not every check passed")
+    _record_file(destination, repo_root).write_text(json.dumps(
+        {"passed": sum(result.status == OK for result in results), "checked": _what_was_checked(destination, repo_root)}, indent=1) + "\n")
+
+
+def require_pass(destination: Destination, repo_root: Path) -> None:
+    """Stop unless the checks have passed for this warehouse, with the code and the account as they are now."""
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        if json.loads(_record_file(destination, repo_root).read_text())["checked"] == _what_was_checked(destination, repo_root):
+            return
+    raise NotChecked(
+        f"the checks every warehouse has to pass have not passed for {destination.name} as it is now: they were never run, or "
+        f"its code or account changed since. Run this once (about a minute):\n"
+        f"    uv run --extra {destination.name} python scripts/check_destination.py --destination {destination.name}")

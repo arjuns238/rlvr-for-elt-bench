@@ -247,7 +247,8 @@ something behind.
 | Both spaces are on the leftover list while they exist and off it once dropped; a dropped login no longer signs in; dropping twice is safe | yes |
 | A content check that cannot sign in gives no verdict; an empty space is not graded as loaded; a model that was not built is reported as not there | yes |
 | The addresses a rollout may reach are the warehouse's own names, never a wildcard | yes |
-| The account gives every login nothing a rollout must not have (Snowflake: `scripts/snowflake/lock_down.sql`) | yes |
+| The account gives every login nothing a rollout must not have, by the destination's own account of it (`excess_rights`; Snowflake: `scripts/snowflake/lock_down.sql`) | yes |
+| The same, tried: a rollout cannot ask an AI model, write where other logins can read, read from outside storage, or use other compute (each may be left out with a written reason) | yes |
 | The destination answers everything the environment asks | no |
 | A rollout is handed its own login and nothing of the grading login | no |
 | Only an Airbyte load into the rollout's own space counts: not another rollout's, not a space with a longer or shorter name, not empty or deleted settings | no |
@@ -261,7 +262,7 @@ the suite against a small warehouse kept in memory with one flaw at a time,
 Two things keep it from being too hard. One statement per kind is enough, and
 only reading, copying, creating, changing and dropping cannot be left out.
 
-Snowflake passes all 45 checks on the real account (2026-12-16, about a minute,
+Snowflake passes all 53 checks on the real account (2026-12-16, about a minute,
 two temporary spaces made and dropped). With every rollout's role
 deliberately given to every login, 10 of them failed, as they should. The
 check on reading another rollout's queries was not among those ten: that
@@ -271,6 +272,19 @@ alone. The three rows marked "no" also run in the tests for every listed
 destination. For Redshift or Databricks the suite is ready and has never been
 run. The suite starts the account's warehouse for a few small statements,
 because the owner has to run each one.
+
+**Once per warehouse, and training asks for it.** `excess_rights` is a
+destination's own word about itself, and a destination with all its methods
+can still have a mistake in one of them. These checks try things instead of
+asking, so `scripts/train.py` does not start before they have passed. The pass
+is remembered and holds until the destination's code, the checks or the
+account change; it is not repeated at every run. This is there for honest
+mistakes: whoever runs the training wants a sound environment, and nothing
+here is meant to stop them from editing it.
+
+Unlike the attempts on another rollout's space, the four attempts at what a
+warehouse gives by itself cannot be shown to be right first, because nobody is
+meant to have those rights. A mistyped one would look refused.
 
 What a pass does not show is that a destination is safe. It shows the things
 listed hold. A warehouse can have a way in that nobody listed. Two things
@@ -642,7 +656,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (596 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (613 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |

@@ -175,6 +175,22 @@ class MemoryWarehouse:
             visible += self.queries[self.owners[target.database]]
         return any(target.tag in text for text in visible)
 
+    def _beyond(self, kind):
+        if f"a rollout can {kind}" not in self.flaws:
+            raise Refused(kind)
+
+    def ask_a_model(self, session, space):
+        self._beyond("ask_a_model")
+
+    def write_shared(self, session, space):
+        self._beyond("write_shared")
+
+    def read_outside(self, session, space):
+        self._beyond("read_outside")
+
+    def other_compute(self, session, space):
+        self._beyond("other_compute")
+
     def state(self, space):
         return copy.deepcopy(self.tables.get(space.database))
 
@@ -230,6 +246,7 @@ FLAWS = {
     "a load into a shorter name counts": {"no other load counts"},
     "its own load does not count": {"a load into the rollout's own space counts"},
     "the account gives everybody too much": {"the account gives every login nothing a rollout must not have"},
+    **{f"a rollout can {kind}": {f"a rollout cannot {what}"} for kind, what in conformance.BEYOND_THE_TASK.items()},
     # ---- grading
     "a failed sign-in reads as missing tables": {"a content check that cannot sign in says so, and gives no verdict"},
     "an empty space reads as loaded": {"no table counts as loaded in a space where none was loaded"},
@@ -343,6 +360,80 @@ def test_the_spaces_are_named_like_the_environments_own_so_the_leftover_check_se
     assert len(names) == 50 and all(name.startswith("ELT_ROLLOUT_") and name.isupper() for name in names)
 
 
+def test_a_warehouse_that_says_it_gives_nothing_extra_is_tried_all_the_same():
+    """`excess_rights` is the destination's own word. Here it says "nothing" and a rollout can still call a model."""
+    warehouse = MemoryWarehouse("a rollout can ask_a_model")
+    assert warehouse.excess_rights() == []
+    assert failed(run(warehouse)) == {"a rollout cannot ask an AI model"}
+
+
+@pytest.mark.parametrize("kind", conformance.BEYOND_THE_TASK)
+def test_a_warehouse_without_ai_functions_or_the_like_can_say_so(kind):
+    results = run(MemoryWarehouse(does_not_apply={kind: "this warehouse has no such thing"}))
+    assert not failed(results) and sum(r.status == DOES_NOT_APPLY for r in results) == 2
+
+
+# ---------------------------------------------------------------------------
+# Once per warehouse: training asks whether the checks have passed
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def warehouse_on_disk(tmp_path, monkeypatch):
+    """A warehouse whose code is a file that can be edited, and a folder with its credential file."""
+    source = tmp_path / "warehouse.py"
+    source.write_text("# version 1\n")
+    (tmp_path / "snowflake_credential.json").write_text('{"account": "ONE"}')
+    monkeypatch.setattr(conformance.inspect, "getsourcefile", lambda kind: str(source))
+    return MemoryWarehouse(), tmp_path, source
+
+
+def test_training_is_refused_until_the_checks_have_passed_once_and_then_not_asked_again(warehouse_on_disk):
+    warehouse, folder, _ = warehouse_on_disk
+    with pytest.raises(conformance.NotChecked, match="scripts/check_destination.py --destination snowflake"):
+        conformance.require_pass(warehouse, folder)
+    conformance.record_pass(warehouse, folder, run(warehouse))
+    for _ in range(3):
+        conformance.require_pass(warehouse, folder)
+
+
+@pytest.mark.parametrize("what", ["the destination's code", "the account", "the checks", "the record"])
+def test_a_pass_no_longer_counts_once_what_it_was_about_has_changed(what, warehouse_on_disk, monkeypatch):
+    warehouse, folder, source = warehouse_on_disk
+    conformance.record_pass(warehouse, folder, run(warehouse))
+    if what == "the destination's code":
+        source.write_text("# version 2\n")
+    elif what == "the account":
+        (folder / "snowflake_credential.json").write_text('{"account": "TWO"}')
+    elif what == "the checks":
+        changed = folder / "conformance.py"
+        changed.write_text("# more checks\n")
+        monkeypatch.setattr(conformance, "__file__", str(changed))
+    else:
+        (folder / "snowflake_checked.json").write_text("not json")
+    with pytest.raises(conformance.NotChecked):
+        conformance.require_pass(warehouse, folder)
+
+
+def test_only_a_full_pass_is_remembered_and_nothing_secret_is_in_the_record(warehouse_on_disk):
+    warehouse, folder, _ = warehouse_on_disk
+    for results in ([], run(MemoryWarehouse("another rollout can read"))):
+        with pytest.raises(ValueError):
+            conformance.record_pass(warehouse, folder, results)
+    assert not (folder / "snowflake_checked.json").exists()
+    conformance.record_pass(warehouse, folder, run(warehouse))
+    assert set(json.loads((folder / "snowflake_checked.json").read_text())) == {"passed", "checked"}
+
+
+def test_training_asks_before_it_spends_anything_and_the_record_stays_out_of_git():
+    from pathlib import Path
+    root = Path(conformance.__file__).resolve().parents[1]
+    train = (root / "scripts" / "train.py").read_text()
+    assert train.index("require_pass(destination, REPO_ROOT)") < train.index("train.main(config)")
+    assert "*_checked.json" in (root / ".gitignore").read_text().splitlines()
+    check = (root / "scripts" / "check_destination.py").read_text()
+    assert check.index("if not args.offline:\n        record_pass(") > check.index("sys.exit(1)")
+
+
 # ---------------------------------------------------------------------------
 # Every listed destination, as far as that goes without an account
 # ---------------------------------------------------------------------------
@@ -437,6 +528,25 @@ def test_looking_for_another_rollouts_queries_does_not_put_its_tag_in_ones_own(k
     assert kit.read_queries(RecordingSession(rows=[("select 1",)]), THEIRS) is False
 
 
+def test_snowflakes_kit_counts_as_refused_only_if_every_way_is_refused(kit):
+    """Two AI functions: the first is refused and the second works. That is not a refusal."""
+    class OneWorks(RecordingSession):
+        def cursor(self):
+            cursor, execute = super().cursor(), RecordingCursor.execute
+
+            def choosy(statement):
+                execute(cursor, statement)
+                if "cortex.complete" in statement:
+                    raise Refused(statement)
+                return cursor
+            cursor.execute = choosy
+            return cursor
+
+    session = OneWorks()
+    kit.ask_a_model(session, MINE)                  # does not raise
+    assert len(session.sent) == 2
+
+
 def test_snowflakes_kit_leaves_nothing_out(kit):
     assert SnowflakeKit.does_not_apply == {} and all(
-        callable(getattr(kit, kind)) for kind in {**conformance.MUST_BE_REFUSED, **conformance.MAY_NOT_APPLY})
+        callable(getattr(kit, kind)) for kind in {**conformance.MUST_BE_REFUSED, **conformance.CAN_BE_LEFT_OUT})

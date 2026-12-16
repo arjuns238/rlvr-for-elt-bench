@@ -119,6 +119,16 @@ To see the same path without a model:
 ### 3. Training steps on real rewards
 
 ```bash
+uv run --extra snowflake python scripts/check_destination.py --destination snowflake      # once per warehouse, about a minute
+```
+
+This signs in as two rollouts and has one try to reach the other's data, and
+then things a warehouse may give every login by itself, such as AI functions.
+A model learns whatever a hole in the warehouse allows, so training does not
+start before this has passed. It is asked for again only if the destination's
+code, the checks or the account change. Then:
+
+```bash
 uv run --extra snowflake python scripts/train.py --host azureuser@<vm address> --steps 2 --group-size 4
 ```
 
@@ -273,8 +283,7 @@ account's owner to run once; `scripts/snowflake/setup_account.py` does the
 rest and writes `snowflake_credential.json`, which git ignores.
 `scripts/vm/push_snowflake_credential.sh` copies the part the benchmark's own
 set-up scripts expect to the VM. `scripts/check_destination.py --destination snowflake`
-checks that one rollout cannot reach another's database, with the other checks
-every destination has to pass (it makes and drops two temporary rollout spaces).
+checks the result (it makes and drops two temporary rollout spaces).
 
 The second half of that SQL, `scripts/snowflake/lock_down.sql`, takes back
 rights that Snowflake gives every login by itself (AI functions, compute

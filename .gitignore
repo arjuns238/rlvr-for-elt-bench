@@ -3,6 +3,7 @@
 .env.*
 !.env.example
 *_credential.json
+*_checked.json
 *credentials*.json
 profiles.yml
 inputs/
