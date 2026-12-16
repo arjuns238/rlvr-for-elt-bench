@@ -327,9 +327,6 @@ took 14 minutes on 4 CPUs.
   removes any other and says why. That rule fixes the connector and the
   settings that say where it reads from. A connector setting that redirects it
   in some way the rule does not list would get through.
-- Airbyte's own network is limited by name only: from inside its cluster a
-  numeric address can be reached. A rollout cannot give Airbyte such a source,
-  so this matters only if the rule above has a mistake.
 - A rollout that changes a source table is detected, not prevented: it is not
   graded, and later groups of the run refuse to start until the source is
   reloaded with `scripts/vm/start_sources.sh <task>`.
@@ -342,6 +339,6 @@ took 14 minutes on 4 CPUs.
   connection before syncing: Airbyte offers that only on its internal API,
   which stays closed apart from four addresses that read one job.
 - Each rollout's `documentation` folder has one page the benchmark does not
-  have (`job_logs.md`). A model evaluated elsewhere will not find it there.
-- A reply without a tool call ends a rollout. A weak model that answers with a
-  plan and no command scores zero for that reason alone.
+  have (`job_logs.md`). It is there because the gateway hides why a sync
+  failed, and the model needs that feedback to debug. A model evaluated
+  elsewhere will not find it there.
