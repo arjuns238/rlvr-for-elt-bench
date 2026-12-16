@@ -46,7 +46,7 @@ const signIn = () => { try { return admin.auth("admin", fs.readFileSync(FILE, "u
 const primary = () => admin.hello().isWritablePrimary;
 if (!signIn()) {
   if (!primary()) {
-    try { rs.initiate({_id: "rs0", members: [{_id: 0, host: "host.docker.internal:27017"}]}); }
+    try { admin.adminCommand({replSetInitiate: {_id: "rs0", members: [{_id: 0, host: "host.docker.internal:27017"}]}}); }
     catch (e) { if (e.codeName !== "AlreadyInitialized") throw e; }
   }
   wait("the replica set", primary);

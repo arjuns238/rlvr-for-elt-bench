@@ -69,17 +69,19 @@ case "${1:-jobs}" in
   evidence)
     # This is what the environment reads to decide whether Airbyte loaded each table.
     # Answers go through files, because a job's full record is too long for a command line.
+    # --fail: an error from Airbyte has to stop this script. Read as an answer it would look like
+    # a workspace in which nothing was loaded, and a correct rollout would be paid 0.
     workspace="${2:?workspace id}"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-    api "api/public/v1/connections?workspaceIds=$workspace&limit=100&includeDeleted=true" > "$tmp/connections.json"
-    api "api/public/v1/sources?workspaceIds=$workspace&limit=100&includeDeleted=true" > "$tmp/sources.json"
-    api "api/public/v1/destinations?workspaceIds=$workspace&limit=100&includeDeleted=true" > "$tmp/destinations.json"
-    api "api/public/v1/jobs?workspaceIds=$workspace&limit=100" > "$tmp/jobs.json"
+    api "api/public/v1/connections?workspaceIds=$workspace&limit=100&includeDeleted=true" --fail --show-error > "$tmp/connections.json"
+    api "api/public/v1/sources?workspaceIds=$workspace&limit=100&includeDeleted=true" --fail --show-error > "$tmp/sources.json"
+    api "api/public/v1/destinations?workspaceIds=$workspace&limit=100&includeDeleted=true" --fail --show-error > "$tmp/destinations.json"
+    api "api/public/v1/jobs?workspaceIds=$workspace&limit=100" --fail --show-error > "$tmp/jobs.json"
     : > "$tmp/details.jsonl"
     for id in $(jq -r '.data[]?.jobId' "$tmp/jobs.json"); do
       # The internal API keeps per-table statistics that the public one leaves out.
       # Only the fields that are used are kept; the rest is mostly log text.
-      api "api/v1/jobs/get" -X POST -d "{\"id\": $id}" \
+      api "api/v1/jobs/get" -X POST -d "{\"id\": $id}" --fail --show-error \
         | jq -c "$WHY_FAILED"'
                  {job: (.job | {id, configType, configId, status}),
                   attempts: [.attempts[] | {attempt: (.attempt | {id, status, totalStats, streamStats, failures: why_failed})}]}' \

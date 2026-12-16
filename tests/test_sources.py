@@ -289,6 +289,15 @@ def test_mongodb_asks_for_a_login_here_though_the_benchmarks_does_not():
     assert "--auth --keyFile" in command and all(option in command for option in theirs["command"])
 
 
+def test_setting_mongodb_up_uses_only_the_connection_it_opened(vm):
+    """The script runs `mongosh --nodb`, where the shell's own `db` and `rs` have nothing to talk to. An `rs.initiate`
+    failed there, and only on a machine whose MongoDB was new; one that had been set up before never got to it."""
+    assert vm.run("mongo_login.sh", "set-up").returncode == 0
+    assert "--nodb" in vm.js and "admin.adminCommand({replSetInitiate:" in vm.js
+    scripts = (VM_SCRIPTS / "mongo_login.sh").read_text()
+    assert not re.search(r"(?<![\w.])(rs|db)\.\w", "\n".join(line for line in scripts.splitlines() if not line.lstrip().startswith("#")))
+
+
 def test_a_rollouts_mongodb_login_reads_its_tasks_database_and_has_no_other_role(vm):
     done = vm.run("mongo_login.sh", "create", RUN, TASK)
     assert done.returncode == 0, done.stderr

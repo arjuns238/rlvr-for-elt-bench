@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -317,3 +319,31 @@ def test_real_records_of_a_task_with_mongodb_and_api_sources_satisfy_every_requi
     again = by_table(syncs_from_evidence(saved["evidence"], into(saved["database"]), declared_for_address))
     assert not again["a_table_of_another_task"].from_declared_source
     assert not any(s.from_outside_the_task for s in again.values())
+
+
+@pytest.mark.parametrize("broken", ["/connections?", "/sources?", "/destinations?", "/jobs?", "/jobs/get", None])
+def test_an_error_from_airbyte_is_not_read_as_nothing_loaded(tmp_path, broken):
+    """The real script, with a stand-in for curl that answers one address with an error.
+    Read as an answer, the error would say the workspace is empty, and a correct rollout would be paid 0."""
+    (tmp_path / "sudo").write_text("#!/bin/sh\nprintf cGFzc3dvcmQ=\n")
+    (tmp_path / "curl").write_text(f"""#!/bin/sh
+cat > /dev/null
+case "$*" in
+  *"{broken}"*)     # as curl does it: an HTTP error is an exit code only with --fail
+    case "$*" in *--fail*) exit 22 ;; esac
+    echo '{{"status": 500, "title": "unexpected-problem"}}' ;;
+  *"/jobs/get"*) echo '{{"job": {{"id": 7, "configType": "sync"}}, "attempts": []}}' ;;
+  *"/jobs?"*) echo '{{"data": [{{"jobId": 7}}]}}' ;;
+  *) echo '{{"data": []}}' ;;
+esac
+""")
+    for program in ("sudo", "curl"):
+        (tmp_path / program).chmod(0o755)
+    result = subprocess.run(["bash", str(REPO_ROOT / "scripts/vm/airbyte_jobs.sh"), "evidence", "a-workspace"],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60,
+                            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    if broken:
+        assert result.returncode != 0 and not result.stdout.strip()
+    else:
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["job_details"][0]["job"]["id"] == 7
