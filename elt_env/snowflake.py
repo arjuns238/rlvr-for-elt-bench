@@ -4,6 +4,7 @@ This is the only file that knows about Snowflake. The environment asks a
 destination for the things listed in destination.py, and another warehouse
 would answer the same questions in its own file:
 
+    excess_rights          what every login on the account can do that a rollout must not
     create_rollout_space   an empty, private place for one rollout to work in
     drop_rollout_space     remove it
     agent_config           what to write into the task's config.yaml for that place
@@ -31,8 +32,6 @@ imported and tested without credentials or the Snowflake driver.
 from __future__ import annotations
 
 import json
-import logging
-import os
 import re
 import secrets
 import shutil
@@ -65,9 +64,6 @@ OUTSIDE_STORAGE_SETTINGS = ("REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_CREATION", "R
 
 # Snowflake's error number for "object does not exist or not authorized".
 OBJECT_DOES_NOT_EXIST = 2003
-
-
-logger = logging.getLogger(__name__)
 
 
 def _new_password(length: int = 32) -> str:
@@ -111,10 +107,6 @@ def rights_of_everybody(cursor) -> list[str]:
     return sorted(found)
 
 
-class AccountIsOpen(RuntimeError):
-    """The Snowflake account gives every login rights that a rollout must not have."""
-
-
 @dataclass(frozen=True)
 class SnowflakeDestination:
     credential_file: Path
@@ -149,6 +141,10 @@ class SnowflakeDestination:
 
     # ---- a rollout's private space ----------------------------------------
 
+    def excess_rights(self) -> list[str]:
+        with self._connect_as_harness() as connection:
+            return rights_of_everybody(connection.cursor())
+
     def create_rollout_space(self, database: str, task: str) -> RolloutLogin:
         """Make an empty database for one rollout, and a login that can reach only it.
 
@@ -170,7 +166,6 @@ class SnowflakeDestination:
         password = _new_password()
         with self._connect_as_harness() as connection:
             cursor = connection.cursor()
-            self._refuse_an_open_account(cursor)
             cursor.execute(f"create or replace database {database}")
             cursor.execute(f"create schema {database}.{schema}")
             cursor.execute(f"create or replace role {role}")
@@ -182,19 +177,6 @@ class SnowflakeDestination:
             cursor.execute(f"grant usage, create schema on database {database} to role {role}")
             cursor.execute(f"grant ownership on schema {database}.{schema} to role {role}")
         return RolloutLogin(username=user, password=password, role=role)
-
-    @staticmethod
-    def _refuse_an_open_account(cursor) -> None:
-        """Stop before anything is made if a rollout's login would get more than it is granted here."""
-        rights = rights_of_everybody(cursor)
-        if not rights:
-            return
-        message = ("every login on this Snowflake account, so also a rollout's, has: " + "; ".join(rights)
-                   + ". The account's owner can take that back once with scripts/snowflake/lock_down.sql")
-        if os.environ.get("ELT_ACCEPT_OPEN_ACCOUNT") == "1":       # for an account whose owner will not change it
-            logger.warning("%s. Going on, because ELT_ACCEPT_OPEN_ACCOUNT=1 is set.", message)
-            return
-        raise AccountIsOpen(message + ", or set ELT_ACCEPT_OPEN_ACCOUNT=1 to run rollouts all the same.")
 
     def drop_rollout_space(self, database: str) -> None:
         database = identifier(database)
@@ -385,10 +367,6 @@ class SnowflakeKit:
             rows = sorted(str(row[0]) for row in cursor.execute(
                 f"select note from {database}.{schema}.{self.MARKER}").fetchall()) if self.MARKER in tables else []
         return {"tables": tables, "marker_rows": rows}
-
-    def rights_of_everybody(self) -> list[str]:
-        with self.destination._connect_as_harness() as connection:
-            return rights_of_everybody(connection.cursor())
 
     def airbyte_settings(self, space) -> dict:
         credentials = self.destination._credentials()

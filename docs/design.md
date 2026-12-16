@@ -203,7 +203,8 @@ that lost its connection while the laptop slept reported "nothing left
 behind" with four containers on the VM (section 6).
 
 **Adding a warehouse.** The environment never names Snowflake. It is handed a
-destination and asks it eight things (`elt_env/destination.py`): make and drop
+destination and asks it nine things (`elt_env/destination.py`): what every login
+on the warehouse can do that a rollout must not, make and drop
 a rollout's private space, list the ones that exist, what to write into the
 task's config for it, whether an Airbyte destination points at it, the
 warehouse's addresses, the content check, and reading one data model. The
@@ -212,7 +213,7 @@ and checked by the suite below, which each warehouse has to pass.
 
 What another warehouse has to add:
 
-- **one file with those eight methods**, as `snowflake.py` is Snowflake's.
+- **one file with those nine methods**, as `snowflake.py` is Snowflake's.
   This is nearly all of the work, and per-rollout isolation is the hard part
   of it;
 - **one line in `make_destination`** (`elt_env/destination.py`), where every
@@ -221,7 +222,8 @@ What another warehouse has to add:
   The benchmark has a script for each warehouse, but a pin here means the
   script was read and run, and only Snowflake's has been;
 - **its own account set-up**, as `scripts/snowflake/` and
-  `scripts/vm/push_snowflake_credential.sh` are Snowflake's;
+  `scripts/vm/push_snowflake_credential.sh` are Snowflake's, including taking
+  back what the warehouse gives every login by itself;
 - **a kit for the checks below**: how to sign in as a rollout, and one
   statement for each thing a rollout must not be able to do to another's
   space.
@@ -246,6 +248,7 @@ something behind.
 | A content check that cannot sign in gives no verdict; an empty space is not graded as loaded; a model that was not built is reported as not there | yes |
 | The addresses a rollout may reach are the warehouse's own names, never a wildcard | yes |
 | The account gives every login nothing a rollout must not have (Snowflake: `scripts/snowflake/lock_down.sql`) | yes |
+| The destination answers everything the environment asks | no |
 | A rollout is handed its own login and nothing of the grading login | no |
 | Only an Airbyte load into the rollout's own space counts: not another rollout's, not a space with a longer or shorter name, not empty or deleted settings | no |
 
@@ -258,13 +261,13 @@ the suite against a small warehouse kept in memory with one flaw at a time,
 Two things keep it from being too hard. One statement per kind is enough, and
 only reading, copying, creating, changing and dropping cannot be left out.
 
-Snowflake passes all 44 checks on the real account (2026-12-16, about a minute,
+Snowflake passes all 45 checks on the real account (2026-12-16, about a minute,
 two temporary spaces made and dropped). With every rollout's role
 deliberately given to every login, 10 of them failed, as they should. The
 check on reading another rollout's queries was not among those ten: that
 weakening does not expose queries, so on the real account this check has only
 been shown to work for the owner, and that it can fail is shown in the tests
-alone. The two rows marked "no" also run in the tests for every listed
+alone. The three rows marked "no" also run in the tests for every listed
 destination. For Redshift or Databricks the suite is ready and has never been
 run. The suite starts the account's warehouse for a few small statements,
 because the owner has to run each one.
@@ -385,8 +388,11 @@ there is nothing to wipe.
   gives every login rights of its own accord: AI functions, compute pools, a
   role with a database that everybody may write to. A check between two
   rollouts' databases does not see these. The account's owner takes them back
-  once; until then no rollout's space is made, and the error names what is
-  open.
+  once; until then nothing is made, and the error names what is open. Which
+  rights these are differs from warehouse to warehouse, so each destination
+  has to say (`excess_rights`). That the question is asked does not differ:
+  the environment asks it of any warehouse before a group is set up, and a
+  destination that does not answer is refused like one that is open.
 
 Behind all this is a backstop. After loading, `source_fingerprint.py` records
 everything in S3 and MongoDB and the task's Postgres tables. When a group
@@ -636,7 +642,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (589 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (596 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |

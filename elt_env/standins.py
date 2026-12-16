@@ -118,9 +118,13 @@ class StandInDestination:
         self.models_built = True
         self.check_fails = False
         self.model_error: Exception | None = None
+        self.excess: list[str] = []         # what every login on this warehouse could do besides its own work
         # When set, about half the rollouts "build" their data models and half do not,
         # decided by the database name, so that a group's rewards differ.
         self.mixed_results = False
+
+    def excess_rights(self):
+        return self.excess
 
     def create_rollout_space(self, database, task):
         self.databases.add(database)

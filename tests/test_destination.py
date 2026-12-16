@@ -253,3 +253,74 @@ def test_the_lookup_is_the_only_place_that_names_a_real_destination():
     text = Path(destination_module.__file__).read_text()
     assert text.count("from elt_env.snowflake import") == 1
     assert text.index("from elt_env.snowflake import") > text.index("def make_destination")
+
+
+# ---------------------------------------------------------------------------
+# What every login on the warehouse can do: asked of any warehouse before anything is made
+# ---------------------------------------------------------------------------
+
+def groups_environments(tmp_path, monkeypatch, destination):
+    """Set up a group on `destination`. Returns what it raised, or None, and the stand-ins."""
+    import elt_env.env as env_module
+    from elt_env.env import EltEnvGroupBuilder
+    from elt_env.standins import StandInAirbyte, StandInHost
+    host, airbyte = StandInHost(), StandInAirbyte(destination)
+    group = EltEnvGroupBuilder(task=TASK, group_size=2, model_name="Qwen/Qwen4-35B-A3B:peft:262144", host=host,
+                               destination=destination, airbyte=airbyte, ground_truth_dir=tmp_path)
+    try:
+        envs = asyncio.run(group.make_envs())
+        assert len(envs) == 2
+        return None, host, airbyte
+    except destination_module.WarehouseIsOpen as refused:
+        return refused, host, airbyte
+
+
+@pytest.mark.parametrize("warehouse", BENCHMARK_WAREHOUSES)
+def test_no_rollout_starts_on_a_warehouse_that_gives_every_login_too_much(warehouse, tmp_path, monkeypatch):
+    """The same code for every warehouse: the environment asks, the destination answers."""
+    from elt_env.standins import StandInDestination
+    destination = StandInDestination(name=warehouse)
+    destination.excess = ["a database every login may write to"]
+    refused, host, airbyte = groups_environments(tmp_path, monkeypatch, destination)
+    assert warehouse in str(refused) and "a database every login may write to" in str(refused)
+    assert f"scripts/{warehouse}/lock_down.sql" in str(refused)
+    assert not destination.databases and not airbyte.workspaces and not host.commands          # nothing was made
+
+    destination.excess = []
+    assert groups_environments(tmp_path, monkeypatch, destination)[0] is None
+
+
+def test_a_warehouse_that_does_not_answer_is_refused_like_one_that_is_open(tmp_path, monkeypatch):
+    """Forgetting the question must not read as "nothing to worry about"."""
+    from elt_env.standins import StandInDestination
+
+    class Forgot(StandInDestination):
+        excess_rights = None                                    # the method was never written
+
+    class LeftEmpty(StandInDestination):
+        def excess_rights(self):                                # copied from the interface and not filled in
+            """What a rollout's login could do ..."""
+
+    for destination in (Forgot(name="redshift"), LeftEmpty(name="redshift")):
+        monkeypatch.setenv("ELT_ACCEPT_OPEN_ACCOUNT", "1")      # this accepts rights that were named, not a missing answer
+        refused, host, airbyte = groups_environments(tmp_path, monkeypatch, destination)
+        assert "does not say" in str(refused) and not destination.databases and not airbyte.workspaces
+
+
+def test_an_owner_who_will_not_change_the_account_can_go_on_knowingly(tmp_path, monkeypatch, caplog):
+    from elt_env.standins import StandInDestination
+    destination = StandInDestination(name="databricks")
+    destination.excess = ["AI functions"]
+    monkeypatch.setenv("ELT_ACCEPT_OPEN_ACCOUNT", "1")
+    assert groups_environments(tmp_path, monkeypatch, destination)[0] is None
+    assert "Going on" in caplog.text and "AI functions" in caplog.text
+
+
+def test_the_sources_of_a_task_are_the_same_whatever_the_warehouse():
+    """source_fingerprint.py reads them from any warehouse's copy of the task."""
+    tasks = [path.name for path in (official.benchmark_dir() / "elt-bench" / "snowflake").iterdir() if path.is_dir()]
+    for task in tasks:
+        copies = [{kind: official.task_config(task, warehouse).get(kind) for kind in ("postgres", "mongodb", "aws_s3")}
+                  for warehouse in BENCHMARK_WAREHOUSES]
+        assert copies[0] == copies[1] == copies[2], task
+    assert '"inputs"' not in (VM_SCRIPTS / "source_fingerprint.py").read_text()

@@ -48,8 +48,12 @@ def digest(lines: list[str]) -> str:
 
 
 def task_config(task: str) -> dict:
-    """The benchmark's own copy of the task's config.yaml, not a rollout's."""
-    return yaml.safe_load((BENCH_DIR / "inputs" / task / "config.yaml").read_text())
+    """The benchmark's own copy of the task's config.yaml, not a rollout's. It has one per warehouse
+    (elt-bench/<warehouse>/<task>/); what they say about the sources is the same, so any will do."""
+    copies = sorted((BENCH_DIR / "elt-bench").glob(f"*/{task}/config.yaml"))
+    if not copies:
+        sys.exit(f"the benchmark has no task called {task}")
+    return yaml.safe_load(copies[0].read_text())
 
 
 def declared_in_shared(config: dict) -> list[str]:

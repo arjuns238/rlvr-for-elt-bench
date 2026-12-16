@@ -1,6 +1,6 @@
 """Checks every destination has to pass before rollouts are run on it.
 
-destination.py lists the eight things the environment asks of a warehouse.
+destination.py lists the nine things the environment asks of a warehouse.
 This file checks that a destination's answers keep the environment safe:
 
   - a rollout cannot reach another rollout's data or the grading login;
@@ -127,10 +127,6 @@ class Kit(Protocol):
         """What is in the space, read with the grading login: its tables and the marker's rows.
         Compared before and after the other rollout's attempts, so it must be comparable with ==."""
 
-    def rights_of_everybody(self) -> list[str]:
-        """What every login on the account gets by itself, beyond what a rollout is granted, and must not
-        have: somewhere all logins may write, other roles, other compute, a way to outside data or models."""
-
     def airbyte_settings(self, space: Space) -> dict:
         """The settings of an Airbyte destination that writes into this space."""
 
@@ -180,6 +176,11 @@ def check_offline(destination: Destination, kit: Kit, task: str = "human_resourc
                    f"the kit has neither a method `{kind}` nor a reason in `does_not_apply`")
     unknown = sorted(set(reasons) - set(MAY_NOT_APPLY))
     record("nothing that cannot be left out is marked as not applying", not unknown, f"marked: {', '.join(unknown)}")
+
+    # What the environment asks of every warehouse. One of these missing would otherwise show only on an account.
+    asked = [name for name, member in vars(Destination).items() if callable(member) and not name.startswith("_")]
+    unanswered = [name for name in asked if getattr(type(destination), name, None) in (None, vars(Destination)[name])]
+    record("the destination answers everything the environment asks", not unanswered, f"not written: {', '.join(unanswered)}")
 
     # What a rollout is handed.
     mine = Space("ELT_ROLLOUT_AB12CD34", task, RolloutLogin("the_rollouts_user", "the-rollouts-Passw0rd", "the_rollouts_role"), "tag")
@@ -316,9 +317,9 @@ def check_on_account(destination: Destination, kit: Kit, task: str = "human_reso
             works("the owner can drop its own table (the statement is right)", lambda: kit.drop(owner_session, owner))
 
         # ---- what a rollout gets without being granted it
-        rights = kit.rights_of_everybody()
-        record("the account gives every login nothing a rollout must not have", not rights,
-               f"{len(rights)}: " + "; ".join(rights)[:200])
+        rights = destination.excess_rights()
+        record("the account gives every login nothing a rollout must not have", rights == [],
+               "excess_rights() gave no answer" if rights is None else f"{len(rights)}: " + "; ".join(rights)[:200])
 
         # ---- grading says what it knows, and no more
         hosts = [str(host) for host in destination.allowed_hosts()]

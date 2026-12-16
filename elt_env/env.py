@@ -45,7 +45,7 @@ from tinker_cookbook.tool_use import ToolResult, build_agent_tool_env, simple_to
 from elt_env import official
 from elt_env.airbyte import (AirbyteOnHost, allowed_sources, declared_sources, sync_seconds, syncs_from_evidence,
                              without_secrets)
-from elt_env.destination import Destination, RolloutLogin
+from elt_env.destination import Destination, RolloutLogin, refuse_excess_rights
 from elt_env.reward import CandidateProblem, DataModel, Grade, grade
 from elt_env.sandbox import DockerHost, DockerSandbox, shorten
 
@@ -236,6 +236,9 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         tokenizer = tokenizer_utils.get_tokenizer(self.model_name)
         renderer_name = self.renderer_name or model_info.get_recommended_renderer_name(self.model_name)
         renderer = get_renderer(renderer_name, tokenizer)
+
+        # What every login can do on the warehouse a rollout's can do too. Nothing is made while that is too much.
+        await asyncio.to_thread(refuse_excess_rights, self.destination)
 
         # Rollouts of a task read the same source databases, in this group and in later ones.
         # If an earlier rollout changed a source, nothing started now could load the right data.

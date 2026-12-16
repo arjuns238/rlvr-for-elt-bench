@@ -10,7 +10,11 @@ snowflake.py. Another warehouse is:
   - the benchmark's content check for it, pinned in official.py after it has
     been read and run;
   - its own account set-up, as scripts/snowflake/ and
-    scripts/vm/push_snowflake_credential.sh are Snowflake's;
+    scripts/vm/push_snowflake_credential.sh are Snowflake's. That includes
+    taking back what the warehouse gives every login by itself
+    (scripts/<name>/lock_down.sql). Which rights those are differs from
+    warehouse to warehouse; that the question is asked does not
+    (`excess_rights`);
   - a kit for the checks every destination has to pass (conformance.py): how
     to sign in as a rollout, and one statement for each thing a rollout must
     not be able to do to another's space. `scripts/check_destination.py` runs
@@ -28,6 +32,8 @@ that belongs to another rollout.
 
 from __future__ import annotations
 
+import logging
+import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -35,6 +41,35 @@ from typing import Protocol
 import pandas as pd
 
 from elt_env.reward import SourceTable
+
+logger = logging.getLogger(__name__)
+
+
+class WarehouseIsOpen(RuntimeError):
+    """A rollout's login would be able to do more on the warehouse than the task needs, or the
+    destination does not say what it would be able to do."""
+
+
+def refuse_excess_rights(destination: Destination) -> None:
+    """Ask a destination its `excess_rights` and stop unless it answers that there are none.
+
+    No answer is not "none": a destination that lacks the method, or returns nothing, is refused too.
+    For an account whose owner will not change it, ELT_ACCEPT_OPEN_ACCOUNT=1 goes on with a warning;
+    that covers rights that were named, not a question that was left open.
+    """
+    ask = getattr(destination, "excess_rights", None)
+    rights = ask() if callable(ask) else None
+    if not isinstance(rights, list):
+        raise WarehouseIsOpen(f"the {destination.name} destination does not say what every login on that warehouse can do "
+                              f"(excess_rights, see {Path(__file__).name}), so no rollout is started on it")
+    if not rights:
+        return
+    message = f"a rollout's login on {destination.name} could do more than the task needs: " + "; ".join(rights)
+    if os.environ.get("ELT_ACCEPT_OPEN_ACCOUNT") == "1":
+        logger.warning("%s. Going on, because ELT_ACCEPT_OPEN_ACCOUNT=1 is set.", message)
+        return
+    raise WarehouseIsOpen(message + f". The account's owner can take that back once (scripts/{destination.name}/lock_down.sql), "
+                                    "or set ELT_ACCEPT_OPEN_ACCOUNT=1 to run rollouts all the same.")
 
 
 @dataclass(frozen=True)
@@ -47,6 +82,12 @@ class RolloutLogin:
 
 class Destination(Protocol):
     name: str       # the benchmark's name for the warehouse, e.g. "snowflake"
+
+    def excess_rights(self) -> list[str]:
+        """What a rollout's login could do on this warehouse that the task does not need, one line each;
+        an empty list if nothing. Warehouses give every login some rights by themselves, whatever it is
+        granted: to write somewhere all logins can, to use models or compute, to read from outside.
+        The environment asks this before it makes anything, and makes nothing unless the answer is []."""
 
     def create_rollout_space(self, database: str, task: str) -> RolloutLogin:
         """Make an empty, private place for one rollout, and a login that can reach only it."""

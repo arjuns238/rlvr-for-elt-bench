@@ -178,7 +178,7 @@ class MemoryWarehouse:
     def state(self, space):
         return copy.deepcopy(self.tables.get(space.database))
 
-    def rights_of_everybody(self):
+    def excess_rights(self):
         return ["a database every login may write to"] if "the account gives everybody too much" in self.flaws else []
 
     def airbyte_settings(self, space):
@@ -299,6 +299,16 @@ def test_a_kit_without_one_of_the_kinds_is_incomplete():
 
     warehouse = NoCopy()
     assert failed(check_offline(warehouse, warehouse, TASK)) == {"the kit can try to copy a table out of it"}
+
+
+@pytest.mark.parametrize("question", ["excess_rights", "rollout_spaces", "allowed_hosts"])
+def test_a_question_a_new_warehouse_does_not_answer_shows_without_an_account(question):
+    """Written as None, or taken over from the interface without filling it in."""
+    from elt_env.destination import Destination
+    for answer in (None, vars(Destination)[question]):
+        warehouse = type("NewWarehouse", (MemoryWarehouse,), {question: answer})()
+        (found,) = [r for r in check_offline(warehouse, warehouse, TASK) if r.check == "the destination answers everything the environment asks"]
+        assert found.status == FAIL and question in found.detail
 
 
 def test_a_destination_without_a_kit_is_told_what_is_missing():

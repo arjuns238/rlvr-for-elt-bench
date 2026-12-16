@@ -88,7 +88,7 @@ def test_a_rollout_gets_a_database_a_schema_and_a_login_of_its_own(snowflake):
     destination, connection = snowflake
     login = destination.create_rollout_space("elt_rollout_ab12", "human_resources")
     assert login.username == "ELT_ROLLOUT_AB12_USER" and login.role == "ELT_ROLLOUT_AB12_ROLE"
-    said = [s for s in connection.statements if not s.startswith("show")]       # it first looks at the account's own rights
+    said = connection.statements
     assert said[0] == "create or replace database ELT_ROLLOUT_AB12"
     assert said[1] == "create schema ELT_ROLLOUT_AB12.HUMAN_RESOURCES"
     assert any(s.startswith("create or replace user ELT_ROLLOUT_AB12_USER") and f"'{login.password}'" in s for s in said)
@@ -191,38 +191,25 @@ HARMLESS = [("USAGE", "DATABASE", "SNOWFLAKE_SAMPLE_DATA"), ("SELECT", "TABLE", 
             ("VIEW LINEAGE", "ACCOUNT", "A"), ("MANAGE ACCESS ON CHART ARTIFACTS", "ACCOUNT", "A")]
 
 
-def test_an_account_whose_owner_took_those_rights_back_is_accepted(snowflake):
+def test_an_account_whose_owner_took_those_rights_back_has_none_left(snowflake):
     destination, connection = snowflake
     connection.everybody = HARMLESS
-    assert destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources").username == "ELT_ROLLOUT_AB12_USER"
+    assert destination.excess_rights() == []
 
 
 @pytest.mark.parametrize("grant", NOT_FOR_A_ROLLOUT + [("CREATE SCHEMA", "DATABASE", "SHARED"), ("INSERT", "TABLE", "SHARED.X.Y"),
                                                        ("OWNERSHIP", "SCHEMA", "SHARED.X")], ids=lambda g: f"{g[0]} {g[2]}")
-def test_no_rollout_gets_a_space_while_every_login_has_a_right_like_this(snowflake, grant):
-    from elt_env.snowflake import AccountIsOpen
+def test_a_right_like_this_is_named(snowflake, grant):
     destination, connection = snowflake
     connection.everybody = HARMLESS + [grant]
-    with pytest.raises(AccountIsOpen, match="lock_down.sql") as stopped:
-        destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources")
-    assert grant[2] in str(stopped.value) and "SAMPLE" not in str(stopped.value)
-    assert not any(statement.startswith("create") for statement in connection.statements)       # nothing was made
+    (named,) = destination.excess_rights()
+    assert grant[0] in named and grant[2] in named
 
 
-def test_nor_while_snowflake_may_read_from_any_outside_storage(snowflake):
-    from elt_env.snowflake import AccountIsOpen
+def test_so_is_snowflake_reading_from_any_outside_storage(snowflake):
     destination, connection = snowflake
     connection.settings = {"PREVENT_LOAD_FROM_INLINE_URL": "false"}
-    with pytest.raises(AccountIsOpen, match="PREVENT_LOAD_FROM_INLINE_URL is off"):
-        destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources")
-
-
-def test_an_owner_who_will_not_change_the_account_can_go_on_knowingly(snowflake, monkeypatch, caplog):
-    destination, connection = snowflake
-    connection.everybody = NOT_FOR_A_ROLLOUT
-    monkeypatch.setenv("ELT_ACCEPT_OPEN_ACCOUNT", "1")
-    assert destination.create_rollout_space("ELT_ROLLOUT_AB12", "human_resources")
-    assert "Going on" in caplog.text and "SNOWFLAKE_LEARNING_ROLE" in caplog.text
+    assert destination.excess_rights() == ["PREVENT_LOAD_FROM_INLINE_URL is off"]
 
 
 def test_the_lock_down_takes_back_every_right_the_check_looks_for():
@@ -392,7 +379,7 @@ def test_a_destination_answers_every_question_the_environment_asks(destination_c
     """destination.py lists what the environment needs from a warehouse. Adding a warehouse means
     writing one class with these methods; the environment and the reward stay as they are. (The
     scripts are where a destination is constructed, so they would name the new class.)"""
-    assert len(REQUIRED) == 8
+    assert len(REQUIRED) == 9
     for name in REQUIRED:
         wanted = list(inspect.signature(getattr(Destination, name)).parameters)
         found = list(inspect.signature(getattr(destination_class, name)).parameters)
