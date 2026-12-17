@@ -3,14 +3,82 @@
 A reinforcement-learning environment for
 [ELT-Bench](https://github.com/uiuc-kang-lab/ELT-Bench), built on the
 [Tinker cookbook](https://github.com/thinking-machines-lab/tinker-cookbook).
+A language model is given a data-engineering task and a shell, builds the
+whole pipeline on a real Airbyte and a real warehouse, and is rewarded for
+what the warehouse holds at the end.
 
-In each rollout a language model is given an ELT-Bench task and a shell. It
-has to configure Airbyte through Terraform to load the task's source tables
-into a warehouse, write dbt models for the data models the task asks for, and
-stop. The environment then reads the warehouse and Airbyte's records and
-returns a reward. The design, the reward's rules, the ways of cheating that
-were closed and what has been run on the real stack are in
+This page describes the environment first, then
+[the three things to run](#the-three-things-to-run), then
+[how to set up the real stack](#the-real-stack). The full design, with the
+reasons, the ways of cheating that were closed and what has been run, is in
 [docs/design.md](docs/design.md).
+
+## The environment
+
+One rollout is one attempt at one ELT-Bench task:
+
+1. **Set-up.** The rollout gets its own container, its own warehouse database
+   with a login that reaches only that database, and its own Airbyte
+   workspace. The container holds the task's folder: the description, the
+   connection details and the documentation.
+2. **The model works.** It is shown the benchmark's own instruction and has
+   one tool, a shell. It reads the task, configures Airbyte through Terraform,
+   runs the syncs that load the source tables, then writes and runs dbt models
+   for the tables the task asks for. It sees the output of every command, so
+   it can find and fix its own mistakes.
+3. **The end.** The rollout ends when the model stops calling the tool, or at
+   a limit (in training 50 turns or 30 minutes, unless set otherwise).
+4. **Grading.** The container is paused, and the environment reads the
+   warehouse and Airbyte's records and computes the reward.
+5. **Cleanup.** Everything made for the rollout is removed, whether or not it
+   was graded.
+
+### Features
+
+- **The benchmark's own tasks and grading.** All 100 tasks are read from
+  ELT-Bench at a pinned commit, and its own functions decide what is right.
+- **Reward from execution.** The reward depends on what is in the warehouse
+  and in Airbyte's records, not on what the model says it did.
+- **Loading has to go through Airbyte.** Writing the tables straight into the
+  warehouse earns nothing.
+- **Rollouts are kept apart.** A group runs side by side on one VM. A rollout
+  cannot open another's database or workspace, can only read the shared
+  sources, and never holds the login used for grading.
+- **Running out is graded too.** A rollout that runs out of turns, tokens or
+  time is graded on what it left, like any other.
+- **Feedback for debugging.** The model can read the record and log of its own
+  Airbyte syncs, so it can see why one failed.
+- **The warehouse is a plug-in.** Snowflake is supported. Another warehouse is
+  one file with nine methods plus its set-up, and `scripts/check_destination.py`
+  tests it on a real account before any training
+  ([details](#supported-tasks-and-warehouses)).
+- **Training on the cookbook's loop.** Groups of rollouts of the same task,
+  rewards centred within the group, one optimizer step on Tinker per batch.
+- **Testable without accounts.** The same environment runs on stand-ins for
+  the VM, the warehouse and Airbyte, with no key and no network.
+
+### The reward
+
+```
+reward = 0.5 x (share of source tables loaded)
+       + 0.5 x (share of data models right)     if every table is loaded, else + 0
+```
+
+A table is loaded when the benchmark's own content check says it is identical
+to its source and Airbyte has a valid record of loading it. A data model is
+right when the benchmark's own comparison function says it matches the ground
+truth. Nothing in between earns credit. `elt_env/reward.py` has the rules and
+`tests/test_reward.py` shows each one on a small example.
+
+The grader decides the reward however a rollout ends. The cookbook's loop ends
+a rollout by itself when a reply is cut off at the token limit, the
+conversation outgrows the context window or a reply cannot be read, and by
+default gives it -0.1 without grading. Here those rollouts are graded on their
+warehouse like any other, and the cookbook's flat rewards are set to zero.
+A rollout that reaches its time limit is graded the same way. Only a failure
+on our side (the warehouse, Airbyte, the VM or Tinker not answering) leaves a
+rollout without a grade; it is then left out of its group, and the end of the
+run names it and the reason.
 
 ## The three things to run
 
@@ -187,29 +255,6 @@ every rollout solves gives the optimizer nothing), and after training with
 `--checkpoint <sampler path>` for the "after" to put next to the "before".
 `python3 scripts/time_breakdown.py runs/train/<time>` shows where each rollout
 of a training run spent its time.
-
-## The reward, in short
-
-```
-reward = 0.5 x (share of source tables loaded)
-       + 0.5 x (share of data models right)     if every table is loaded, else + 0
-```
-
-A table is loaded when the benchmark's own content check says it is identical
-to its source and Airbyte has a valid record of loading it. A data model is
-right when the benchmark's own comparison function says it matches the ground
-truth. Nothing in between earns credit. `elt_env/reward.py` has the rules and
-`tests/test_reward.py` shows each one on a small example.
-
-The grader decides the reward however a rollout ends. The cookbook's loop ends
-a rollout by itself when a reply is cut off at the token limit, the
-conversation outgrows the context window or a reply cannot be read, and by
-default gives it -0.1 without grading. Here those rollouts are graded on their
-warehouse like any other, and the cookbook's flat rewards are set to zero.
-A rollout that reaches its time limit is graded the same way. Only a failure
-on our side (the warehouse, Airbyte, the VM or Tinker not answering) leaves a
-rollout without a grade; it is then left out of its group, and the end of the
-run names it and the reason.
 
 ## Layout
 
