@@ -304,6 +304,8 @@ def test_a_rollout_that_cannot_be_graded_is_dropped_and_the_rest_of_the_group_go
     run = run_group(scripts, tmp_path, monkeypatch, destination=WarehouseWithAnOutage())
     assert run.rewards == [1.0, 1.0]
     assert [error.error_type for error in run.group.rollout_errors] == ["GradingFailed"]
+    (why,) = run.builder.not_graded.values()
+    assert why.startswith("GradingFailed: table ") and "content check did not run" in why
     assert nothing_left(run)
 
 
@@ -313,12 +315,39 @@ def test_a_group_in_which_no_rollout_can_be_graded_is_an_error_and_is_still_remo
     assert nothing_left(run)
 
 
-def test_a_rollout_that_outlives_its_time_limit_is_dropped_not_scored(tmp_path, monkeypatch):
-    scripts = [LOAD + BUILD, ["wait-forever"], LOAD + BUILD]
+def test_a_rollout_that_reaches_its_time_limit_is_graded_on_what_it_left(tmp_path, monkeypatch):
+    """Stalling is worth what stopping is worth. Were these rollouts dropped, one on its way to a 0
+    would do better by stalling, because a 0 is pushed down against its group and a dropped one is not."""
+
+    class HostWhereACommandRunsUntilItIsStopped(StandInHost):
+        async def run(self, command, stdin=None, timeout=None):
+            if command[:2] == ["docker", "exec"] and b"wait-forever" in (stdin or b""):
+                await asyncio.sleep(int(command[command.index("timeout") + 2]))     # the limit set inside the container
+                return HostResult(124, "", "")
+            return await super().run(command, stdin=stdin, timeout=timeout)
+
     # The limit is far above what a scripted rollout needs (hundredths of a second), so that
-    # only the one that hangs can run into it, however slow the machine.
-    run = run_group(scripts, tmp_path, monkeypatch, host=HostWhereOneCommandHangs(), rollout_time_limit=4)
+    # only the ones that stall can run into it, however slow the machine.
+    scripts = [LOAD + BUILD, ["wait-forever"] + LOAD + BUILD, LOAD + ["wait-forever"] + BUILD, LOAD + BUILD + ["wait-forever"]]
+    run = run_group(scripts, tmp_path, monkeypatch, host=HostWhereACommandRunsUntilItIsStopped(), rollout_time_limit=4)
+    assert not run.group.rollout_errors and not run.builder.not_graded
+    assert [line.split(": ")[1] for line in run.builder.describe_endings()] == ["ended by its time limit and graded on what it left"] * 3
+    ended = sorted((reward, str(trajectory.stop_reason), len(trajectory.transitions))
+                   for reward, trajectory in zip(run.group.get_total_rewards(), run.group.trajectories_G))
+    # What came after the limit was not run. The command that stalled is the last turn, so it is trained on too.
+    assert ended == [(0.0, "rollout_timeout", 1), (0.5, "rollout_timeout", len(LOAD) + 1),
+                     (1.0, "completed", len(LOAD + BUILD) + 1), (1.0, "rollout_timeout", len(LOAD + BUILD) + 1)]
+    assert nothing_left(run)
+
+
+def test_a_rollout_that_hangs_on_our_side_is_dropped_and_the_reason_is_kept(tmp_path, monkeypatch):
+    """A connection that never answers is not the rollout's doing. The cookbook's timeout, set far behind the limit, ends it."""
+    monkeypatch.setattr(env_module, "GRADING_ALLOWANCE", 2)
+    run = run_group([LOAD + BUILD, ["wait-forever"], LOAD + BUILD], tmp_path, monkeypatch,
+                    host=HostWhereOneCommandHangs(), rollout_time_limit=2)
     assert run.rewards == [1.0, 1.0] and len(run.group.rollout_errors) == 1
+    assert list(run.builder.not_graded.values()) == ["it was stopped before it could be graded"]
+    assert "NOT GRADED, left out of its group: it was stopped" in run.builder.describe_endings()[-1]
     assert nothing_left(run)
 
 

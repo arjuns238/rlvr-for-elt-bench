@@ -58,6 +58,8 @@ ok "it cannot empty a table" refused "truncate \"$TABLE\""
 ok "it cannot drop a table" refused "drop table \"$TABLE\""
 ok "it cannot make a table" refused "create table public.made_by_a_rollout (x integer)"
 ok "it cannot make a temporary table" refused "create temporary table made_by_a_rollout (x integer)"
+ok "it cannot store a large object" refused "select lo_create(0)"
+ok "... nor one with something in it" refused "select lo_from_bytea(0, 'x')"
 ok "it cannot connect to another database" not as_rollout postgres "select 1"
 ok "the admin has no password, so no network sign-in" bash "$HERE/source_login.sh" check-closed
 ok "the admin cannot sign in from the sources' network with the published password" not \

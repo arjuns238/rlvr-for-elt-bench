@@ -461,6 +461,24 @@ def fingerprint(tmp_path, monkeypatch, capsys):
     return run
 
 
+def test_postgres_is_hashed_row_by_row_and_what_lies_outside_its_tables_is_counted(monkeypatch):
+    """Postgres cannot hold more than 1 GB in one value, so the rows' hashes must not be put into one string."""
+    import importlib.util
+    import types
+    for name in ("botocore", "botocore.session"):
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    sys.modules["botocore"].session = sys.modules["botocore.session"]
+    spec = importlib.util.spec_from_file_location("source_fingerprint", VM_SCRIPTS / "source_fingerprint.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    asked = []
+    monkeypatch.setattr(module, "run", lambda command: (asked.append(command), "25:-1:7")[1])
+    lines = module.postgres_tables(official.task_config(TASK, "snowflake"))
+    assert lines[-1].startswith("large objects=") and len(lines) == len(asked) == 2      # one table, and what lies outside
+    assert all(command[:3] == ["docker", "exec", "elt-postgres"] for command in asked)
+    assert not any("string_agg" in command[-1] for command in asked)
+
+
 def test_unchanged_sources_have_a_fingerprint_and_it_stays_the_same(fingerprint):
     assert fingerprint("--as-loaded")[0] == 0
     first, second = fingerprint(), fingerprint()
@@ -469,6 +487,7 @@ def test_unchanged_sources_have_a_fingerprint_and_it_stays_the_same(fingerprint)
 
 @pytest.mark.parametrize("where, what, named", [
     ("postgres", ["area_code=2:bb"], "area_code"),                                                          # a changed table
+    ("postgres", ["area_code=2:aa", "large objects=1"], "large objects"),                                   # something outside the tables
     ("s3", ["address-bucket", "address-bucket/CBSA.jsonl=e:5", "address-bucket/notes.txt=f:9"], "notes.txt"),   # a file beside the task's
     ("s3", ["address-bucket", "address-bucket/CBSA.jsonl=e:5", "somewhere-new"], "somewhere-new"),          # an empty new bucket
     ("s3", ["address-bucket", "address-bucket/CBSA.jsonl=changed:5"], "CBSA.jsonl"),

@@ -234,19 +234,33 @@ def syncs_from_evidence(evidence: dict, wrote_into_rollout: Callable[[dict | Non
         into_rollout_space = bool(wrote_into_rollout(destination.get("configuration")))
         source_on_record = bool(source) and source.get("configuration") is not None
         from_outside_the_task = source_on_record and not any(source_matches(source, rule) for rule in task_sources)
-        attempts = [a.get("attempt", a) for a in detail.get("attempts", [])]
-        stream_stats = (attempts[-1].get("streamStats") or []) if attempts else []
-        for stream in stream_stats:
+        for stream, rows in _rows_committed(detail).items():
             # Airbyte names the table after the stream, behind the connection's prefix if it has one.
-            table = (connection.get("prefix") or "") + stream["streamName"]
+            table = (connection.get("prefix") or "") + stream
             syncs.append(AirbyteSync(
                 table=table,
                 succeeded=job.get("status") == "succeeded",
-                rows_committed=int(stream.get("stats", {}).get("recordsCommitted") or 0),
+                rows_committed=rows,
                 into_rollout_space=into_rollout_space,
-                from_declared_source=source_matches(source, declared_for.get(stream["streamName"].lower())),
+                from_declared_source=source_matches(source, declared_for.get(stream.lower())),
                 from_outside_the_task=from_outside_the_task))
     return syncs
+
+
+def _rows_committed(detail: dict) -> dict[str, int]:
+    """How many rows of each table one job wrote, over all its attempts.
+
+    When an attempt fails, Airbyte starts another, which may go on where the first one stopped: the first
+    wrote 10 rows of 25, the second the other 15. Airbyte knows which did and adds them up itself
+    (`streamAggregatedStats`). Records saved before that was read have only the attempts; for a job with
+    one attempt, as nearly all are, the last one says the same.
+    """
+    totals = detail["job"].get("streamAggregatedStats")
+    if totals:
+        return {total["streamName"]: int(total.get("recordsCommitted") or 0) for total in totals}
+    attempts = [a.get("attempt", a) for a in detail.get("attempts", [])]
+    return {stream["streamName"]: int(stream.get("stats", {}).get("recordsCommitted") or 0)
+            for stream in ((attempts[-1].get("streamStats") or []) if attempts else [])}
 
 
 def sync_seconds(evidence: dict) -> list[float]:

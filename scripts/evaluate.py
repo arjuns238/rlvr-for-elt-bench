@@ -100,7 +100,7 @@ async def main() -> None:
     parser.add_argument("--max-tokens-per-turn", type=int, default=8192)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--command-timeout", type=int, default=600)
-    parser.add_argument("--rollout-time-limit", type=int, default=1800, help="seconds; a rollout still running then is dropped")
+    parser.add_argument("--rollout-time-limit", type=int, default=1800, help="seconds; a rollout still running then is stopped and graded on what it left")
     args = parser.parse_args()
     tasks = args.task or ["human_resources"]
 
@@ -167,6 +167,8 @@ async def main() -> None:
                     continue
                 finally:
                     secrets.extend(builder.secrets)
+                    for line in builder.describe_endings():
+                        print(f"  {line}", flush=True)
                 not_graded += size - len(group.trajectories_G)
                 for number, (trajectory, reward) in enumerate(zip(group.trajectories_G, group.get_total_rewards())):
                     last = trajectory.transitions[-1]

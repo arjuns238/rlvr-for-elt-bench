@@ -93,10 +93,40 @@ class DockerHost:
         return HostResult(process.returncode or 0, out.decode(errors="replace"), err.decode(errors="replace"))
 
 
-# Runs inside the container. The command text arrives on standard input and is
-# saved to a file first, for two reasons: a command of any length works, and the
-# command itself gets an empty standard input instead of the rest of its own text.
-RUN_SCRIPT_FROM_STDIN = 'f=$(mktemp) && cat > "$f" && bash "$f" < /dev/null; code=$?; rm -f "$f"; exit $code'
+# Runs inside the container, with the number of bytes to keep as its argument. The command text
+# arrives on standard input and is saved to a file first, for two reasons: a command of any length
+# works, and the command itself gets an empty standard input instead of the rest of its own text.
+#
+# Of what the command prints, only the start and the end leave the container. Without that, a command
+# that prints without end would fill the memory of the process that trains, which reads it all.
+# The start is passed on as it comes, so it is not lost if the output never ends.
+KEEP_START_AND_END = r"""
+import os, sys
+keep = left = int(sys.argv[1])
+end = b""
+while piece := os.read(0, 65536):
+    sys.stdout.buffer.write(piece[:left])
+    sys.stdout.buffer.flush()
+    end = (end + piece[left:])[-keep:]
+    left -= min(left, len(piece))
+sys.stdout.buffer.write(end)
+"""
+RUN_SCRIPT_FROM_STDIN = r"""
+dir=$(mktemp -d) && cat > "$dir/command" && mkfifo "$dir/out" "$dir/err" || exit 1
+keep() { trap '' TERM; python3 -I -S -c '""" + KEEP_START_AND_END + r"""' "$1"; }
+keep "$1" < "$dir/out" & out=$!
+keep "$1" < "$dir/err" >&2 & err=$!
+trap : TERM         # at the time limit all of this is told to stop; the end of the output is still passed on
+bash "$dir/command" < /dev/null > "$dir/out" 2> "$dir/err"; code=$?
+# The output ends when nothing holds it open any more. Something the command left running in the
+# background may hold it for long, so wait two seconds at most.
+for _ in $(seq 40); do
+  kill -0 "$out" 2>/dev/null || kill -0 "$err" 2>/dev/null || break
+  sleep 0.05
+done
+rm -rf "$dir"
+exit $code
+"""
 
 
 class DockerSandbox:
@@ -126,7 +156,7 @@ class DockerSandbox:
         """
         limit = max_output_bytes or DEFAULT_MAX_OUTPUT_BYTES
         in_container = ["docker", "exec", "-i", "-w", workdir or self.workdir, self.container,
-                        "timeout", "--kill-after=5", str(timeout), "bash", "-c", RUN_SCRIPT_FROM_STDIN]
+                        "timeout", "--kill-after=5", str(timeout), "bash", "-c", RUN_SCRIPT_FROM_STDIN, "bash", str(limit)]
         # The extra 30 s is only a backstop for a lost connection.
         result = await self.host.run(in_container, stdin=command.encode(), timeout=timeout + 30)
         stderr = result.stderr

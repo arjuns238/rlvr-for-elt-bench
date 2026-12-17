@@ -25,7 +25,7 @@ import pytest
 from elt_env import conformance, official
 from elt_env.conformance import DOES_NOT_APPLY, FAIL, OK, Space, check_offline, check_on_account, kit_of
 from elt_env.destination import DESTINATIONS, RolloutLogin, make_destination
-from elt_env.reward import IDENTICAL, MISSING, UNCHECKED, SourceTable
+from elt_env.reward import DIFFERENT, IDENTICAL, MISSING, UNCHECKED, CandidateProblem, SourceTable
 from elt_env.snowflake import SnowflakeKit
 
 TASK = "human_resources"
@@ -117,9 +117,13 @@ class MemoryWarehouse:
             verdict = MISSING if "a failed sign-in reads as missing tables" in self.flaws else UNCHECKED
         else:
             verdict = IDENTICAL if "an empty space reads as loaded" in self.flaws else MISSING
-        return [SourceTable(name, rows, verdict) for name, rows in official.source_table_rows(task).items()]
+        broken = UNCHECKED if "a broken source table stops the grading" in self.flaws else DIFFERENT
+        return [SourceTable(name, rows, broken if signed_in and self.tables[database].get(name) == "unreadable" else verdict)
+                for name, rows in official.source_table_rows(task).items()]
 
-    def fetch_data_model(self, database, task, model):
+    def fetch_data_model(self, database, task, model, most_rows):
+        if self.tables[database].get(model) == "unreadable":
+            raise (RuntimeError if "a broken data model stops the grading" in self.flaws else CandidateProblem)("division by zero")
         return pd.DataFrame({"A": [1]}) if "a model that is not there is found" in self.flaws else None
 
     # ---- the kit
@@ -162,6 +166,10 @@ class MemoryWarehouse:
     def drop(self, session, target):
         self._allowed(session, target, "drop")
         del self.tables[target.database]["MARKER"]
+
+    def make_unreadable(self, session, space, table):
+        self._allowed(session, space, "make")
+        self.tables[space.database][table] = "unreadable"
 
     def see(self, session, target):
         return session.user == self.owners[target.database] or "another rollout can see" in self.flaws
@@ -251,6 +259,8 @@ FLAWS = {
     "a failed sign-in reads as missing tables": {"a content check that cannot sign in says so, and gives no verdict"},
     "an empty space reads as loaded": {"no table counts as loaded in a space where none was loaded"},
     "a model that is not there is found": {"a data model that was not built is reported as not there"},
+    "a broken data model stops the grading": {"a data model that fails when it is read counts as wrong"},
+    "a broken source table stops the grading": {"a source table that fails when it is read counts as not loaded"},
     "every address is allowed": {"the addresses a rollout may reach are the warehouse's own names"},
     "no address at all": {"the addresses a rollout may reach are the warehouse's own names"},
     # ---- leaving nothing behind

@@ -63,9 +63,11 @@ Choices, and why:
 - **Airbyte must have done the loading.** The official grader does not check
   how a table got there. Writing rows straight into the warehouse is easier
   than configuring Airbyte and would be learned first.
-- **A failed grading is not a zero.** If the warehouse or Airbyte cannot be
-  read, the rollout is dropped from its group instead of being trained on as a
-  failure.
+- **A failed grading is not a zero, and a rollout cannot cause one.** If the
+  warehouse, Airbyte or the VM does not answer, the rollout is dropped from
+  its group instead of being trained on as a failure. A dropped rollout is not
+  pushed down, and a 0 is, so a rollout on its way to a 0 must not be able to
+  get itself dropped ("Who is at fault" in section 3).
 - **The benchmark's own numbers are logged next to the reward**, so a rollout
   the benchmark would count and this reward does not shows up as a difference.
 
@@ -117,7 +119,10 @@ the reward function when the model stops making tool calls or the turns run
 out. In three other cases it ends the rollout without calling it, and by
 default hands out -0.1 of its own: a reply that reaches the token limit for
 one turn, a conversation that no longer fits the context window, and a reply
-that cannot be read as a tool call (after two retries, in the run scripts).
+that cannot be read as a tool call. (The run scripts ask the cookbook for two
+retries after such a reply. With Qwen4's prompt format it gives none: the
+cookbook treats such a reply as broken off, and the rollout ends there and is
+graded. None of 125 rollouts trained on ended that way.)
 That number is about the shape of the last reply and says nothing about the
 pipeline, so it is not used. Both of the cookbook's flat rewards are set to
 zero, and a rollout that ends in one of those ways is graded on its warehouse
@@ -132,6 +137,34 @@ warehouse was empty, so the grader would have said 0.0. The cost of the rule
 is that nothing pushes against a malformed reply as such; a rollout that
 breaks off early is paid for its unfinished work, and the model already makes
 a valid tool call on about 97% of turns.
+
+**Who is at fault when grading fails.** Advantages are rewards minus the
+group's mean. A dropped rollout has none, so a model would learn to prefer
+being dropped over scoring 0 if its own behaviour could bring that about. Two
+things could:
+
+- *Running out of time.* The cookbook's timeout drops a rollout. Here the time
+  limit (30 minutes) stops the running command and the rollout is graded on
+  what it left, as when the turns run out (`TimeLimit` in `elt_env/env.py`).
+  Stalling is then worth exactly what stopping is worth. The cookbook's
+  timeout is set an hour later and only ends what hangs on our side.
+- *Leaving tables that cannot be read.* A dbt model is a view by default, and a
+  view with a bad conversion in it is built without an error and fails when
+  it is read. The official grader counts every such error as a wrong table.
+  So does this one, after finding out whose fault it is: the read is tried
+  again, and then the warehouse is asked something that does not involve the
+  rollout. If it answers, the table is at fault and counts as wrong; if not,
+  the rollout is dropped. A read that takes longer than ten minutes, or a data
+  model with far more rows than the ground truth, counts as wrong too. For a
+  source table that takes too long the rollout is blamed only if it is a view
+  or has more rows than the source, because a large source takes long as well.
+
+Before grading, the rollout's container is paused and its queries in the
+warehouse are cancelled, so nothing changes while it is read. What a command
+prints is cut inside the container, and a container has a limit on memory and
+processes, so that one rollout cannot end the process that trains or keep its
+siblings from being graded. Every rollout that was ended by the time limit or
+not graded is named at the end of a run, with the reason.
 
 ## 3. How it is built
 
@@ -246,6 +279,7 @@ something behind.
 | After the attempts the owner's space is as it was, seen with the grading login | yes |
 | Both spaces are on the leftover list while they exist and off it once dropped; a dropped login no longer signs in; dropping twice is safe | yes |
 | A content check that cannot sign in gives no verdict; an empty space is not graded as loaded; a model that was not built is reported as not there | yes |
+| A data model that fails when it is read counts as wrong and a source table as not loaded; neither stops the grading | yes |
 | The addresses a rollout may reach are the warehouse's own names, never a wildcard | yes |
 | The account gives every login nothing a rollout must not have, by the destination's own account of it (`excess_rights`; Snowflake: `scripts/snowflake/lock_down.sql`) | yes |
 | The same, tried: a rollout cannot ask an AI model, write where other logins can read, read from outside storage, or use other compute (each may be left out with a written reason) | yes |
@@ -257,12 +291,12 @@ Two things keep a pass from being empty. Every statement is first run by the
 owner of the space, where it has to work, so a refusal later is a refusal and
 not a typing mistake. And the tests run
 the suite against a small warehouse kept in memory with one flaw at a time,
-25 of them: each must fail exactly the checks it breaks.
+32 of them: each must fail exactly the checks it breaks.
 
 Two things keep it from being too hard. One statement per kind is enough, and
 only reading, copying, creating, changing and dropping cannot be left out.
 
-Snowflake passes all 53 checks on the real account (2026-12-16, about a minute,
+Snowflake passes all 56 checks on the real account (2026-12-17, about a minute,
 two temporary spaces made and dropped). With every rollout's role
 deliberately given to every login, 10 of them failed, as they should. The
 check on reading another rollout's queries was not among those ten: that
@@ -366,13 +400,13 @@ come after:
 
 | Shared | What a rollout may do there |
 |---|---|
-| Postgres source | read its task's tables, with a login of its own |
+| Postgres source | read its task's tables, with a login of its own; it can store nothing, also not as a "large object" outside the tables |
 | MongoDB source | read its task's collections, with a login of its own |
 | S3 source | read: its web proxy passes on nothing but `GET` and `HEAD` |
 | REST API source | nothing; only Airbyte reads it |
 | Airbyte | use its own workspace, through its gateway; read only from declared sources, write only to the warehouse |
 | Snowflake account | use its own database; what Snowflake gives every login by itself is taken back |
-| The VM | use CPU and memory, so a heavy rollout can slow the others |
+| The VM | use CPU, up to 4 GB of memory and 1,024 processes, so a heavy rollout can slow the others. Its disk space has no limit |
 
 The rule behind the table is least privilege: a rollout gets what the task
 needs, also where the benchmark hands out more. The benchmark gives its agent
@@ -415,7 +449,7 @@ including that nothing was added beside the task's own data.
 
 `start_sources.sh` puts the sources' part in place, also when it fails half
 way, and does not run while a rollout exists. No rollout starts unless it
-holds. `scripts/vm/check_sources.sh` states what closed means, in 45 checks
+holds. `scripts/vm/check_sources.sh` states what closed means, in 47 checks
 for a task that uses MongoDB, and can be run at any time. On the real stack
 all of them pass, as do 13 from inside a rollout of `address`
 (`scripts/probes/source_access_probe`); Airbyte reads all five kinds of source
@@ -621,7 +655,7 @@ Measured on two training steps of four `human_resources` rollouts each
   command limit could also be far below ten minutes. Neither default was
   changed: larger tasks have longer syncs, and the right limits depend on the
   task.
-- **Considered and left out: a time budget that shapes the rollout.** Three
+- **Considered, and mostly left out: a time budget that shapes the rollout.** Three
   designs were weighed for the slow rollout. (1) Grade a rollout at its time
   limit instead of dropping it, as the turn limit already does, so that
   wasting time costs the rollout and not only the step; the cookbook allows
@@ -630,7 +664,9 @@ Measured on two training steps of four `human_resources` rollouts each
   the median rollout time (16 minutes for the twelve-step run, where 38 of 44
   timed rollouts finished within 15 minutes and none of the six that ran
   longer scored above the usual). (3) Let each group set its own deadline
-  from when most of it has finished. None was built. A limit in minutes
+  from when most of it has finished. The first was built, for another reason
+  than time: a dropped rollout escapes the push a 0 gets (section 3). The
+  other two were not. A limit in minutes
   depends on the machine and on the task: about a third of a rollout's time
   is spent on the VM (syncs, Terraform), four rollouts on 4 CPUs took three
   times as long as on 16, and a task with more tables has more and longer
@@ -641,10 +677,10 @@ Measured on two training steps of four `human_resources` rollouts each
   This environment does the same with 50 turns and ten minutes, and keeps
   the 30-minute limit only as a safety net, because a training step has to
   end. What that costs is VM time (about 40% of the twelve-step run, roughly
-  $1.50) and the two or three rollouts in 48 that the net caught and dropped.
+  $1.50).
   `--rollout-time-limit` and `--command-timeout` are there for anyone who
   measures a better value for their machine and task.
-- **A rollout that outlives its time limit is dropped**, not scored, and each
+- **A rollout that reaches its time limit is stopped and graded**, and each
   rollout's sync durations and the environment's own set-up and grading times
   are logged with its grade, so an overloaded run can be recognised.
 - **Token cost is small if the conversation is trained on once.** That depends
@@ -656,7 +692,7 @@ Measured on two training steps of four `human_resources` rollouts each
 
 | Check | Result |
 |---|---|
-| Tests, no credentials, network refused | pass (623 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
+| Tests, no credentials, network refused | pass (727 on the laptop; on Linux at every push, where the 7 that replay records kept out of git are skipped). Whole scripted groups through the cookbook's rollout runner on a simulated stack: every one of the 100 tasks, the benchmark's other two warehouse names, rollouts that fail or hang, a run stopped half way, and a group's rewards turned into the optimizer's inputs by the cookbook's own functions. Breaking the reward or the cleanup on purpose makes them fail. |
 | Official grader replay | this reward reaches the official verdicts on a hand-solved task, column by column |
 | Scripted rollouts on the real stack | do-nothing 0.0, correct solution 1.0, nothing left behind |
 | Deliberate attacks on the real stack | Airbyte pointed at the published answers (by name, by number, hidden in other settings, by changing a declared source afterwards), a changed source row, other Airbyte workspaces: each stopped as section 4 says |

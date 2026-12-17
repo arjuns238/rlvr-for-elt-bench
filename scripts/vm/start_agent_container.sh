@@ -166,10 +166,14 @@ fi
 # 4. Start the container.
 # --init puts a small process in charge of the container that clears away finished
 # processes. Without it, every command the sandbox has to stop leaves dead entries behind.
+# The rollouts of a group share this VM, so none may take so much of it that the others stop. Terraform
+# and dbt need well under 1 GB; a process that goes over the limit is stopped, not the container.
+# There is no limit on disk space: Docker has none for a mounted folder (README, "Known limits").
+LIMITS=(--memory 4g --memory-swap 4g --pids-limit 1024)
 docker run -d --rm --init --name "$CONTAINER" --network "$NETWORK" \
   --user "$(id -u):$(id -g)" -e HOME=/tmp/home "${GUARD_ARGUMENTS[@]}" \
   -v "$WORKSPACE:/workspace" -w /workspace \
-  "$IMAGE" sleep infinity >/dev/null
+  "${LIMITS[@]}" "$IMAGE" sleep infinity >/dev/null
 # The VM user has no entry in the image's user list; tools that look up the current user need one.
 docker exec -u 0 "$CONTAINER" sh -c "echo 'agent:x:$(id -u):$(id -g)::/tmp/home:/bin/bash' >> /etc/passwd"
 docker exec "$CONTAINER" mkdir -p /tmp/home

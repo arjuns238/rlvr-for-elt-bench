@@ -84,6 +84,8 @@ SQL
 revoke all on schema public from public;
 grant usage on schema public to "readers_of_$DATABASE";
 grant select on all tables in schema public to "readers_of_$DATABASE";
+-- Postgres lets every login store "large objects", outside any table, and let others read them.
+revoke execute on function lo_creat(integer), lo_create(oid), lo_from_bytea(oid, bytea) from public;
 SQL
     ;;
   admin-open)

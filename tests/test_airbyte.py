@@ -11,6 +11,7 @@ import copy
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -319,6 +320,51 @@ def test_real_records_of_a_task_with_mongodb_and_api_sources_satisfy_every_requi
     again = by_table(syncs_from_evidence(saved["evidence"], into(saved["database"]), declared_for_address))
     assert not again["a_table_of_another_task"].from_declared_source
     assert not any(s.from_outside_the_task for s in again.values())
+
+
+def test_rows_of_a_load_that_airbyte_finished_in_a_second_attempt_are_added_up(declared):
+    """The first attempt wrote 10 rows and broke off; the second went on from there. All 25 are loaded."""
+    answer = evidence()
+    job = next(d for d in answer["job_details"] if d["attempts"][0]["attempt"]["streamStats"][0]["streamName"] == "employee")
+    first = {"attempt": {"id": 0, "status": "failed", "streamStats": [{"streamName": "employee", "stats": {"recordsCommitted": 10}}]}}
+    second = {"attempt": {"id": 1, "status": "succeeded", "streamStats": [{"streamName": "employee", "stats": {"recordsCommitted": 15}}]}}
+    job["attempts"] = [first, second]
+    job["job"]["streamAggregatedStats"] = [{"streamName": "employee", "recordsCommitted": 25, "wasResumed": True}]
+    assert by_table(syncs_from_evidence(answer, into(DATABASE), declared))["employee"].rows_committed == 25
+
+
+def test_a_table_the_last_attempt_did_not_have_to_write_again_is_still_on_record(declared):
+    answer = evidence()
+    job = next(d for d in answer["job_details"] if d["attempts"][0]["attempt"]["streamStats"][0]["streamName"] == "employee")
+    job["attempts"].append({"attempt": {"id": 1, "status": "succeeded", "streamStats": []}})
+    job["job"]["streamAggregatedStats"] = [{"streamName": "employee", "recordsCommitted": 25}]
+    assert by_table(syncs_from_evidence(answer, into(DATABASE), declared))["employee"].rows_committed == 25
+
+
+def test_every_job_is_read_however_many_there_are(tmp_path):
+    """The real script against a stand-in for curl that has 230 jobs and gives 100 at a time, oldest first."""
+    (tmp_path / "sudo").write_text("#!/bin/sh\nprintf cGFzc3dvcmQ=\n")
+    (tmp_path / "curl").write_text(f"""#!{sys.executable}
+import json, re, sys
+sys.stdin.read()
+said = " ".join(sys.argv)
+if "/jobs?" in said:
+    first = int(re.search(r"offset=(\\d+)", said).group(1))
+    print(json.dumps({{"data": [{{"jobId": n}} for n in range(first + 1, min(first + 100, 230) + 1)]}}))
+elif "/jobs/" in said:
+    number = json.loads(sys.argv[sys.argv.index("-d") + 1])["id"]
+    print(json.dumps({{"job": {{"id": number, "configType": "sync"}}, "attempts": []}}))
+else:
+    print('{{"data": []}}')
+""")
+    for program in ("sudo", "curl"):
+        (tmp_path / program).chmod(0o755)
+    result = subprocess.run(["bash", str(REPO_ROOT / "scripts/vm/airbyte_jobs.sh"), "evidence", "a-workspace"],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120,
+                            env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"})
+    assert result.returncode == 0, result.stderr
+    found = json.loads(result.stdout)
+    assert [d["job"]["id"] for d in found["job_details"]] == [j["jobId"] for j in found["jobs"]] == list(range(1, 231))
 
 
 @pytest.mark.parametrize("broken", ["/connections?", "/sources?", "/destinations?", "/jobs?", "/jobs/get", None])

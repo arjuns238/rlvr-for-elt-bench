@@ -40,7 +40,7 @@ S3_ON_THIS_MACHINE = "http://localhost:4566"        # ELT-Bench elt-docker/docke
 
 
 def run(command: list[str]) -> str:
-    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=300).stdout.strip()
+    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=600).stdout.strip()
 
 
 def digest(lines: list[str]) -> str:
@@ -65,18 +65,24 @@ def declared_in_shared(config: dict) -> list[str]:
 
 
 def postgres_tables(config: dict) -> list[str]:
-    """One line per table of the task: its row count and a hash over all rows, whatever order they are stored in."""
+    """One line per table of the task: its row count and a hash over all rows, whatever order they are stored in.
+    And one for what is stored in the database outside any table.
+
+    The hash is the sum of the rows' own hashes, each half by itself. Putting them in order and hashing
+    the list would need all of them in memory at once, and Postgres stops at 1 GB, which the two
+    largest tasks pass."""
     postgres = config.get("postgres", {}).get("config")
     if not postgres:
         return []
+    def ask(query: str) -> str:     # through the container's local socket: the admin cannot sign in over the network
+        return run(["docker", "exec", "elt-postgres", "psql", "-X", "-U", "postgres", "-d", postgres["database"], "-At", "-c", query])
+
     lines = []
     for table in sorted(postgres["tables"]):
-        query = (f"select count(*) || ':' || coalesce(md5(string_agg(md5(t::text), '' order by md5(t::text))), '') "
-                 f'from "{postgres["schema"]}"."{table}" t')
-        # Through the container's local socket: the admin cannot sign in over the network.
-        lines.append(f"{table}=" + run(["docker", "exec", "elt-postgres", "psql", "-X", "-U", "postgres",
-                                        "-d", postgres["database"], "-At", "-c", query]))
-    return lines
+        halves = [f"coalesce(sum(('x' || substr(hash, {start}, 16))::bit(64)::bigint::numeric), 0)" for start in (1, 17)]
+        lines.append(f"{table}=" + ask(f"select concat_ws(':', count(*), {', '.join(halves)}) from "
+                                       f'(select md5(t::text) as hash from "{postgres["schema"]}"."{table}" t) as rows'))
+    return lines + ["large objects=" + ask("select count(*) from pg_largeobject_metadata")]
 
 
 def s3_objects() -> list[str]:
@@ -104,6 +110,7 @@ def main() -> None:
     task = sys.argv[1]
     config = task_config(task)
     now = {task: postgres_tables(config), "shared": s3_objects() + mongodb_collections()}
+    tables = sum(not line.startswith("large objects=") for line in now[task])
     there = {line.split("=")[0] for line in now["shared"]}
     missing = [name for name in declared_in_shared(config) if name not in there]
     if missing:
@@ -113,7 +120,7 @@ def main() -> None:
     if sys.argv[2:] == ["--as-loaded"]:
         for name, lines in now.items():
             (RECORDS / f"{name}.json").write_text(json.dumps(lines, indent=0) + "\n")
-        print(f"recorded {len(now[task])} Postgres tables of {task}, and {len(now['shared'])} buckets, files and collections")
+        print(f"recorded {tables} Postgres tables of {task}, and {len(now['shared'])} buckets, files and collections")
         return
 
     for name, lines in now.items():
@@ -127,7 +134,7 @@ def main() -> None:
             named = ", ".join(sorted({line.split("=")[0] for line in different})[:8])
             print(f"the sources are not as they were loaded ({named}): run start_sources.sh {task}", file=sys.stderr)
             sys.exit(3)
-    print(f"{digest(now[task] + now['shared'])} ({len(now[task])} tables, {len(now['shared'])} shared)")
+    print(f"{digest(now[task] + now['shared'])} ({tables} tables, {len(now['shared'])} shared)")
 
 
 if __name__ == "__main__":

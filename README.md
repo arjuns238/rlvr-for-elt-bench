@@ -43,8 +43,10 @@ models scores 1.0, doing nothing 0.0, writing the tables directly 0.0.
   differently;
 - **what the model sees**: the official instruction, and the output of its
   own commands;
-- **when things fail**: a rollout that cannot be graded or hangs is dropped
-  and the rest of its group goes on; everything is removed in every case;
+- **when things fail**: a rollout that runs out of time or leaves broken tables
+  is graded on what it left; one that cannot be graded because something on our
+  side failed is dropped and the rest of its group goes on; everything is
+  removed in every case;
 - **towards training**: a group's rewards become the per-token numbers the
   optimizer is given, through the cookbook's own functions.
 
@@ -204,6 +206,10 @@ a rollout by itself when a reply is cut off at the token limit, the
 conversation outgrows the context window or a reply cannot be read, and by
 default gives it -0.1 without grading. Here those rollouts are graded on their
 warehouse like any other, and the cookbook's flat rewards are set to zero.
+A rollout that reaches its time limit is graded the same way. Only a failure
+on our side (the warehouse, Airbyte, the VM or Tinker not answering) leaves a
+rollout without a grade; it is then left out of its group, and the end of the
+run names it and the reason.
 
 ## Layout
 
@@ -372,6 +378,9 @@ ssh azureuser@<vm address> 'elt-env/scripts/vm/start_sources.sh <task>'      # a
 - A rollout can read why its own sync failed, and the log, but cannot test a
   connection before syncing: Airbyte offers that only on its internal API,
   which stays closed apart from four addresses that read one job.
+- A rollout's container has a limit on memory and processes but none on disk
+  space, because Docker has none for a mounted folder. A rollout that fills the
+  VM's disk keeps the others from being graded.
 - Each rollout's `documentation` folder has one page the benchmark does not
   have (`job_logs.md`). It is there because the gateway hides why a sync
   failed, and the model needs that feedback to debug. A model evaluated

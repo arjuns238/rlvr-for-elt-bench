@@ -42,6 +42,7 @@ class RecordingConnection:
         self.rows = list(rows)
         self.everybody: list[tuple[str, str, str]] = []
         self.settings: dict[str, str] = {}
+        self.answers: dict[str, list] = {}      # part of a statement -> its rows
 
     def __enter__(self):
         return self
@@ -62,6 +63,9 @@ class RecordingConnection:
         if self.statements[-1].startswith("show parameters like '"):
             name = self.statements[-1].split("'")[1]
             return [(name, self.settings.get(name, "true"))]
+        for part, rows in self.answers.items():
+            if part in self.statements[-1]:
+                return rows
         return self.rows
 
     def fetchone(self):
@@ -112,7 +116,8 @@ def test_every_rollout_gets_a_different_password_that_needs_no_escaping(snowflak
 def test_dropping_removes_the_database_the_user_and_the_role(snowflake):
     destination, connection = snowflake
     destination.drop_rollout_space("ELT_ROLLOUT_AB12")
-    assert connection.statements == ["drop database if exists ELT_ROLLOUT_AB12",
+    assert connection.statements == ["alter user if exists ELT_ROLLOUT_AB12_USER abort all queries",
+                                     "drop database if exists ELT_ROLLOUT_AB12",
                                      "drop user if exists ELT_ROLLOUT_AB12_USER",
                                      "drop role if exists ELT_ROLLOUT_AB12_ROLE"]
 
@@ -269,19 +274,82 @@ def open_ok(path) -> bool:
         return False
 
 
-def test_a_content_check_that_could_not_run_marks_every_table_unchecked(snowflake, monkeypatch):
+def answers(monkeypatch, yes: bool):
+    """Whether Snowflake itself answers the grading login when a read has failed."""
+    monkeypatch.setattr(SnowflakeDestination, "_answers", lambda self: yes)
+
+
+@pytest.mark.parametrize("snowflake_answers", [True, False])
+def test_a_content_check_that_could_not_run_marks_every_table_unchecked(snowflake, monkeypatch, snowflake_answers):
     destination, _ = snowflake
+    answers(monkeypatch, snowflake_answers)
+    runs = []
 
     def fails(command, **_):
+        runs.append(command)
         raise subprocess.CalledProcessError(1, command, stderr="could not connect")
 
     monkeypatch.setattr(subprocess, "run", fails)
     tables = destination.check_source_tables("ELT_ROLLOUT_AB12", "human_resources", LOGIN)
-    assert [t.content for t in tables] == [UNCHECKED] * 3
+    assert [t.content for t in tables] == [UNCHECKED] * 3 and len(runs) == 2       # tried twice
+
+
+ERROR = {"status": "error", "error": "100051 (22012): Division by zero"}
+
+
+@pytest.mark.parametrize("snowflake_answers, verdict", [(True, DIFFERENT), (False, UNCHECKED)])
+def test_a_source_table_that_cannot_be_read_is_not_loaded_unless_snowflake_is_down(snowflake, monkeypatch, snowflake_answers, verdict):
+    """Were it "unchecked", a rollout could keep out of its group's update by breaking its own table."""
+    destination, _ = snowflake
+    answers(monkeypatch, snowflake_answers)
+    monkeypatch.setattr(subprocess, "run", content_check_that_writes(
+        {"employee": ERROR, "location": {"status": "identical"}, "position": {"status": "missing_in_run"}}, {}))
+    tables = destination.check_source_tables("ELT_ROLLOUT_AB12", "human_resources", LOGIN)
+    assert [t.content for t in tables] == [verdict, IDENTICAL, MISSING]
+
+
+def test_a_table_that_failed_once_and_then_could_be_read_gets_the_second_verdict(snowflake, monkeypatch):
+    destination, _ = snowflake
+    good = {name: {"status": "identical"} for name in ("employee", "location", "position")}
+    results = iter([{**good, "employee": ERROR}, good])
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: content_check_that_writes(next(results), {})(*a, **k))
+    assert [t.content for t in destination.check_source_tables("ELT_ROLLOUT_AB12", "human_resources", LOGIN)] == [IDENTICAL] * 3
+
+
+@pytest.mark.parametrize("found, verdict", [
+    ([("EMPLOYEE", "VIEW", None), ("LOCATION", "BASE TABLE", 8)], DIFFERENT),           # Airbyte makes no views
+    ([("EMPLOYEE", "BASE TABLE", 10**9), ("LOCATION", "BASE TABLE", 8)], DIFFERENT),    # far more than the source has
+    ([("EMPLOYEE", "BASE TABLE", 25), ("LOCATION", "BASE TABLE", 8), ("NOTES", "VIEW", None)], UNCHECKED),
+])
+def test_a_check_that_runs_out_of_time_counts_against_the_rollout_only_if_its_tables_explain_it(snowflake, monkeypatch, found, verdict):
+    """A large source can take long as well. Then the limit is wrong, not the rollout."""
+    destination, statements = snowflake
+    answers(monkeypatch, True)
+    runs = []
+
+    def too_slow(command, timeout, **_):
+        runs.append(timeout)
+        raise subprocess.TimeoutExpired(command, timeout)
+
+    monkeypatch.setattr(subprocess, "run", too_slow)
+    statements.answers["information_schema.tables"] = found
+    tables = destination.check_source_tables("ELT_ROLLOUT_AB12", "human_resources", LOGIN)
+    assert [t.content for t in tables] == [verdict] * 3 and runs == [600]               # not tried again
+
+
+def test_what_the_rollout_still_has_running_is_stopped_before_its_tables_are_checked(snowflake, monkeypatch):
+    """A query goes on when the program that sent it is gone, on the warehouse all rollouts share."""
+    destination, statements = snowflake
+    before = []
+    check = content_check_that_writes({name: {"status": "identical"} for name in ("employee", "location", "position")}, {})
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: (before.extend(statements.statements), check(*a, **k))[1])
+    destination.check_source_tables("elt_rollout_ab12", "human_resources", LOGIN)
+    assert before == [f"alter user if exists {LOGIN.username} abort all queries"]
 
 
 def test_a_table_the_check_says_nothing_about_is_unchecked_not_missing(snowflake, monkeypatch):
     destination, _ = snowflake
+    answers(monkeypatch, True)
     monkeypatch.setattr(subprocess, "run", content_check_that_writes({"employee": {"status": "identical"}}, {}))
     tables = destination.check_source_tables("ELT_ROLLOUT_AB12", "human_resources", LOGIN)
     assert [t.content for t in tables] == [IDENTICAL, UNCHECKED, UNCHECKED]
@@ -305,13 +373,22 @@ def grader_connection(snowflake, monkeypatch):
 
     class Reader:
         answer: object = pd.DataFrame({"POSITION_ID": [1]})
+        rows = 1
         asked: list = []
+        settings: list = []
         closed = 0
 
         def _give(self):
             if isinstance(self.answer, Exception):
                 raise self.answer
             return self.answer
+
+        def conn(self):
+            return types.SimpleNamespace(cursor=lambda: types.SimpleNamespace(execute=Reader.settings.append))
+
+        def table_size(self, database, schema, table):
+            self._give()
+            return self.rows
 
         def query_evaluation_sql(self, sql, database):
             Reader.asked.append(("the benchmark's query", database))
@@ -324,7 +401,7 @@ def grader_connection(snowflake, monkeypatch):
         def close(self):
             Reader.closed += 1
 
-    Reader.asked, Reader.closed = [], 0
+    Reader.asked, Reader.settings, Reader.closed = [], [], 0
     monkeypatch.setattr(snowflake_module.official, "connectors",
                         lambda: types.SimpleNamespace(get_connector=lambda name, login: Reader()))
     return snowflake[0], Reader
@@ -333,37 +410,80 @@ def grader_connection(snowflake, monkeypatch):
 def test_a_data_model_is_read_with_the_benchmarks_own_query_when_it_has_one(grader_connection, monkeypatch):
     destination, reader = grader_connection
     monkeypatch.setattr(snowflake_module.official, "evaluation_sql", lambda task, model: "select 1" if model == "positions" else None)
-    assert destination.fetch_data_model("elt_rollout_ab12", "human_resources", "positions") is reader.answer
-    assert destination.fetch_data_model("elt_rollout_ab12", "human_resources", "locations") is reader.answer
+    assert destination.fetch_data_model("elt_rollout_ab12", "human_resources", "positions", 100) is reader.answer
+    assert destination.fetch_data_model("elt_rollout_ab12", "human_resources", "locations", 100) is reader.answer
     assert reader.asked == [("the benchmark's query", "ELT_ROLLOUT_AB12"),
                             ("the whole table", "ELT_ROLLOUT_AB12", "human_resources", "locations")]
     assert reader.closed == 2
+    assert reader.settings == ["alter session set statement_timeout_in_seconds = 600"] * 2
 
 
 def test_a_data_model_that_is_not_there_is_none(grader_connection):
     destination, reader = grader_connection
     reader.answer = ProgrammingError("Object 'POSITIONS' does not exist or not authorized.", errno=2003, sqlstate="42S02")
-    assert destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions") is None
+    assert destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions", 100) is None
     assert reader.closed == 1
 
 
-def test_a_query_that_fails_because_of_the_table_makes_the_model_wrong(grader_connection):
-    destination, reader = grader_connection
-    reader.answer = ProgrammingError("SQL compilation error:\ninvalid identifier 'POSITION_ID'", errno=904, sqlstate="42000")
-    with pytest.raises(CandidateProblem, match="invalid identifier 'POSITION_ID'"):
-        destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions")
-    assert reader.closed == 1
+# What reading a data model can end in because of how the rollout built it. The codes are Snowflake's, from a real account.
+THE_TABLES_FAULT = {
+    "no key column": (ProgrammingError("SQL compilation error:\ninvalid identifier 'POSITION_ID'", 904, "42000"), 1),
+    "a bad conversion": (ProgrammingError("Numeric value 'US$5' is not recognized", 100038, "22018"), 2),
+    "division by zero": (ProgrammingError("Division by zero", 100051, "22012"), 2),
+    "too slow": (ProgrammingError("Statement reached its statement or warehouse timeout of 600 second(s)", 630, "57014"), 1),
+    "a value Python cannot hold": (OverflowError("year 99999 is out of range"), 2),
+}
 
 
-def test_any_other_failure_is_passed_on_so_the_rollout_is_not_scored(grader_connection):
+@pytest.mark.parametrize("what", THE_TABLES_FAULT)
+def test_a_data_model_that_cannot_be_read_is_wrong_when_snowflake_answers(grader_connection, monkeypatch, what):
+    """As for the official grader. Were it a failed grading, a rollout on its way to a 0 could leave
+    a broken view and keep out of its group's update."""
     destination, reader = grader_connection
-    reader.answer = ProgrammingError("warehouse suspended", errno=90105, sqlstate="57014")
-    with pytest.raises(ProgrammingError, match="warehouse suspended"):
-        destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions")
-    reader.answer = ConnectionError("network unreachable")
-    with pytest.raises(ConnectionError):
-        destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions")
-    assert reader.closed == 2
+    answers(monkeypatch, True)
+    reader.answer, tries = THE_TABLES_FAULT[what]
+    with pytest.raises(CandidateProblem, match=str(reader.answer).splitlines()[-1].split("(")[0].replace("$", r"\$")):
+        destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions", 100)
+    assert reader.closed == tries       # read again only where a second try could end differently
+
+
+@pytest.mark.parametrize("what", THE_TABLES_FAULT)
+def test_the_same_failures_are_passed_on_when_snowflake_does_not_answer(grader_connection, monkeypatch, what):
+    destination, reader = grader_connection
+    answers(monkeypatch, False)
+    reader.answer, _ = THE_TABLES_FAULT[what]
+    with pytest.raises(type(reader.answer)):
+        destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions", 100)
+
+
+def test_a_read_that_fails_once_is_tried_again(grader_connection, monkeypatch):
+    destination, reader = grader_connection
+    good, outcomes = reader.answer, iter([ConnectionError("network unreachable")])
+
+    def give(self):
+        for error in outcomes:
+            raise error
+        return good
+
+    monkeypatch.setattr(reader, "_give", give)
+    assert destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions", 100) is good
+
+
+def test_a_data_model_with_far_too_many_rows_is_wrong_and_is_not_read(grader_connection):
+    """Reading it could fill the memory of the process that trains."""
+    destination, reader = grader_connection
+    reader.rows = 101
+    with pytest.raises(CandidateProblem, match="101 rows"):
+        destination.fetch_data_model("ELT_ROLLOUT_AB12", "human_resources", "positions", 100)
+    assert reader.asked == []
+
+
+def test_whether_snowflake_answers_is_asked_with_the_grading_login_and_its_compute(snowflake, monkeypatch):
+    destination, connection = snowflake
+    connection.rows = [(10,)]
+    assert destination._answers() and "generator" in connection.statements[-1]      # a plain "select 1" runs without compute
+    monkeypatch.setattr(SnowflakeDestination, "_connect_as_harness", lambda self: 1 / 0)
+    assert not destination._answers()
 
 
 # ---------------------------------------------------------------------------

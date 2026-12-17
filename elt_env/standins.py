@@ -159,7 +159,7 @@ class StandInDestination:
         verdict = UNCHECKED if self.check_fails else IDENTICAL if self.tables_loaded else MISSING
         return [SourceTable(name, rows, verdict) for name, rows in asked_for.items()]
 
-    def fetch_data_model(self, database, task, model):
+    def fetch_data_model(self, database, task, model, most_rows):
         if self.model_error:
             raise self.model_error
         if self.stack is not None:

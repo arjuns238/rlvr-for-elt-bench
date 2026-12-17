@@ -422,6 +422,35 @@ def test_a_job_that_does_not_exist_cannot_be_read(address, ask, airbyte):
     assert airbyte.internal_requests == []
 
 
+# Airbyte's web server follows a ".." in an address. The gateway adds the admin login to what it passes on, so
+# an address that starts at something of the rollout's own must not be able to end anywhere else.
+WAYS_OUT = ["connections/{own}/../../../../v1/workspaces/list", "connections/{own}/..", "connections/..", "health/../../../v1/workspaces/list",
+            "connections/{own}/%2e%2e/%2e%2e/x", "connections/%2e%2e", "workspaces/{workspace}/../another", "streams/../workspaces",
+            "connections/{own}/anything", "connections//{own}", "./connections", "connections/{own}//", "connections/{own};x", ""]
+
+
+@pytest.mark.parametrize("method", ["GET", "POST", "PATCH", "DELETE"])
+@pytest.mark.parametrize("way", WAYS_OUT)
+def test_no_address_leads_from_a_rollouts_own_objects_to_anything_else(way, method, ask, airbyte):
+    airbyte.add_job(309, "succeeded", attempts=[[]])
+    assert ask("GET", "connections/connection-of-job-309")[0] == 200        # it is this rollout's own
+    reached = []
+    answer = airbyte.answer
+    airbyte.answer = lambda method, path, body: (reached.append(path), answer(method, path, body))[1]
+    address = way.format(own="connection-of-job-309", workspace=WORKSPACE)
+    status, _ = ask(method, address, None if method in ("GET", "DELETE") else {})
+    assert status in (403, 404) and reached == []
+    assert ask.gateway.events[-1]["allowed"] is False
+
+
+def test_an_address_may_end_in_a_slash_and_keeps_its_question(ask, airbyte):
+    reached = []
+    answer = airbyte.answer
+    airbyte.answer = lambda method, path, body: (reached.append(path), answer(method, path, body))[1]
+    assert ask("GET", "connections/?limit=5")[0] == 200
+    assert reached == [f"/api/public/v1/connections?limit=5&workspaceIds={WORKSPACE}"]
+
+
 # Addresses of the internal API that change something, answer for every workspace, or start code
 # (from Airbyte's API description), and guesses a model made in saved rollouts.
 CLOSED = [("POST", "jobs/job_success_with_attempt_number"), ("POST", "attempt/save_stats"), ("POST", "jobs/cancel"),

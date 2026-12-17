@@ -73,6 +73,12 @@ def test_equal_groups_in_a_row_stop_the_run():
     assert outcome.startswith("stopped: the last 3 groups each had all rewards equal") and len(groups) >= 3
 
 
+@pytest.mark.parametrize("rewards, equal", [((1.0, 1.0), True), ((0.5, 0.5, None), True), ((1.0, 0.5), False),
+                                            ((None, None), False), ((1.0, None, None), False), ((), False)])
+def test_a_group_that_could_not_be_graded_is_not_a_group_with_equal_rewards(rewards, equal):
+    assert train.all_equal(finished_group(*rewards)) is equal
+
+
 def test_a_run_stopped_in_the_middle_of_a_group_leaves_nothing_behind(stand_ins):
     """The stop rule fires while the next group's rollouts are already running: their databases,
     Airbyte workspaces and containers exist at that moment and must be removed."""

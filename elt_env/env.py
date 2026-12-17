@@ -26,6 +26,7 @@ import contextlib
 import dataclasses
 import json
 import logging
+import math
 import time
 import uuid
 from collections.abc import Sequence
@@ -33,13 +34,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated
 
+import tinker
 from tinker_cookbook import model_info, tokenizer_utils
 from tinker_cookbook.renderers import get_renderer
 from tinker_cookbook.renderers.base import Message
 from tinker_cookbook.rl.rollout_limits import ParseErrorPolicy
 from tinker_cookbook.rl.rollout_presets import RolloutConfig
 from tinker_cookbook.rl.rollout_strategy import MinViableGroup, RolloutStrategy
-from tinker_cookbook.rl.types import Env, EnvGroupBuilder, InitialObservationOverflow
+from tinker_cookbook.rl.types import (STOP_METRIC_PREFIX, Env, EnvGroupBuilder, InitialObservationOverflow, StepResult,
+                                      StopReason)
 from tinker_cookbook.tool_use import ToolResult, build_agent_tool_env, simple_tool_result, tool
 
 from elt_env import official
@@ -54,6 +57,12 @@ logger = logging.getLogger(__name__)
 AGENT_IMAGE = "elt-swe"                      # the benchmark's own image for agents
 SOURCE_NETWORK = "elt-docker_elt_network"    # the Docker network of the task's source databases
 WORKDIR = "/workspace"
+
+# How long one grading may take after a rollout's own time is up, in seconds. Each read has a limit of
+# its own (ten minutes for the content check and for each data model), and a read that reaches it
+# because of what the rollout built counts against the rollout. So this is only reached when something
+# on our side hangs, such as Tinker or the connection to the VM; the rollout is then dropped.
+GRADING_ALLOWANCE = 3600
 
 # The benchmark's own sentence names psql here, which its image does not have: 47 of 105 saved
 # rollouts spent a command finding that out. The programs named below are all installed.
@@ -78,9 +87,25 @@ class GradingFailed(RuntimeError):
     """
 
 
+class TimeLimit:
+    """How long one rollout may still work. The clock starts when the rollout is shown its task."""
+
+    def __init__(self, seconds: float | None):
+        self._seconds = seconds
+        self._ends_at: float | None = None
+        self.ended_the_rollout = False
+
+    def start(self) -> None:
+        if self._seconds is not None:
+            self._ends_at = time.monotonic() + self._seconds
+
+    def left(self) -> float:
+        return math.inf if self._ends_at is None else self._ends_at - time.monotonic()
+
+
 class GradedHoweverItEnds(Env):
-    """The cookbook's environment for one rollout, with one change: a rollout the cookbook ends
-    by itself is graded like any other.
+    """The cookbook's environment for one rollout, with one change: a rollout that is ended from
+    outside is graded like any other.
 
     The cookbook's loop calls the reward function when the model stops making tool calls or the
     turns run out. In three other cases it ends the rollout without calling it and hands out a
@@ -97,14 +122,22 @@ class GradedHoweverItEnds(Env):
     off before it loaded anything scores 0.0; one cut off after finishing scores what it built.
     The cookbook's own note on why the rollout ended (`stop/max_tokens`, `parse_error`) is kept.
 
-    If that grading cannot be done it raises, as it does at a normal ending, and the rollout is
+    The time limit works the same way. When it has passed, nothing more is run and the rollout is
+    graded on what it left. If it were dropped instead, as the cookbook's timeout does, a rollout
+    on its way to a 0 would do better by stalling: the 0 is pushed down against its group, and a
+    dropped rollout is not. The cookbook has a limit that keeps the rollout
+    (RolloutLimits.rollout_timeout_seconds), but it can cut the grading short, it leaves out the
+    command that was running, and a rollout that then cannot be graded takes its whole group along.
+
+    If the grading cannot be done it raises, as it does at a normal ending, and the rollout is
     dropped from its group.
     """
 
-    def __init__(self, inner: Env, grade_now, already_graded):
+    def __init__(self, inner: Env, grade_now, already_graded, time_limit: TimeLimit):
         self._inner = inner
         self._grade_now = grade_now                 # async () -> (reward, metrics)
         self._already_graded = already_graded       # () -> bool: has the reward function been called?
+        self._time_limit = time_limit
 
     def __getattr__(self, name: str):
         # Everything else (`message_env`, the settings the cookbook's runner looks for) is the inner one's.
@@ -119,32 +152,54 @@ class GradedHoweverItEnds(Env):
         return dataclasses.replace(ended, reward=reward,
                                    metrics={**ended.metrics, **metrics, "graded_after_cookbook_ended_it": 1.0})
 
+    def _ended_by_time(self, result: StepResult) -> StepResult:
+        self._time_limit.ended_the_rollout = True
+        return dataclasses.replace(result, episode_done=True, metrics={
+            **result.metrics, f"{STOP_METRIC_PREFIX}{StopReason.ROLLOUT_TIMEOUT}": 1.0})
+
     async def initial_observation(self):
+        self._time_limit.start()
         first = await self._inner.initial_observation()
         return await self._graded(first) if isinstance(first, InitialObservationOverflow) else first
 
     async def step(self, action, *, extra=None):
+        if self._time_limit.left() <= 0:        # the reply came too late: what it asks for is not run
+            return await self._graded(self._ended_by_time(StepResult(
+                reward=0.0, episode_done=True, next_observation=tinker.ModelInput.empty(), next_stop_condition=[])))
         result = await self._inner.step(action, extra=extra)
+        if not result.episode_done and self._time_limit.left() <= 0:
+            result = self._ended_by_time(result)
         return await self._graded(result) if result.episode_done else result
 
 
 class BashTool:
     """The one tool a rollout has: run a shell command in its container."""
 
-    def __init__(self, sandbox: DockerSandbox, command_timeout: int, max_output_chars: int = 16_000):
+    def __init__(self, sandbox: DockerSandbox, command_timeout: int, time_limit: TimeLimit, max_output_chars: int = 16_000):
         self._sandbox = sandbox
         self._command_timeout = command_timeout
+        self._time_limit = time_limit
         self._max_output_chars = max_output_chars
 
     @tool
     async def bash(self, command: Annotated[str, "The bash command to execute."]) -> ToolResult:
         """Run a bash command in the task's container. The working directory is /workspace."""
-        result = await self._sandbox.run_command(command, timeout=self._command_timeout)
+        left = self._time_limit.left()
+        if left <= 0:           # an earlier command of the same reply used up the rollout's time
+            return simple_tool_result(json.dumps({"exit_code": None, "stdout": "", "stderr": "not run: the time is up"}))
+        # A command still running when the rollout's time is up is stopped then.
+        result = await self._sandbox.run_command(command, timeout=math.ceil(min(self._command_timeout, left)))
         return simple_tool_result(json.dumps({
             "exit_code": result.exit_code,
             "stdout": shorten(result.stdout, self._max_output_chars),
             "stderr": shorten(result.stderr, self._max_output_chars),
         }))
+
+
+def most_rows(expected: int) -> int:
+    """The largest data model that is worth reading. A model with other rows than the ground truth is
+    wrong whatever is in it; a far larger one could fill the memory of the process that trains."""
+    return 10 * expected + 10_000
 
 
 class Stopwatch:
@@ -194,7 +249,7 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         max_trajectory_tokens: int | None = None,
         max_generation_tokens: int | None = None,
         parse_error_policy: ParseErrorPolicy | None = None,    # None: one unparseable tool call ends the rollout
-        rollout_time_limit: float | None = None,   # seconds; a rollout still running then is dropped from its group
+        rollout_time_limit: float | None = None,   # seconds; a rollout still running then is stopped and graded as it is
         host_scripts: str = "elt-env/scripts/vm",   # relative to the login's home folder on the host
         records_dir: Path | None = None,    # where to save each rollout's grade and Airbyte's records
         restricted_network: bool = True,    # the container's internet access is closed (start_agent_container.sh)
@@ -224,6 +279,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         # cleanup goes through all of it.
         self.rollouts: list[Rollout] = []
         self.grades: dict[str, Grade] = {}
+        self.not_graded: dict[str, str] = {}    # rollouts dropped from their group, and why
+        self.time_limits: dict[str, TimeLimit] = {}
         self.extra_metrics: dict[str, dict[str, float]] = {}    # per rollout: numbers logged next to the grade
         # Every warehouse password handed to a rollout, so that callers can blank
         # them out of transcripts. The logins themselves are dropped in cleanup.
@@ -272,7 +329,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         envs = []
         for rollout in started:
             rollout.seconds.update(watch.seconds)
-            bash_tool = BashTool(rollout.sandbox, self.command_timeout)
+            time_limit = self.time_limits[rollout.rollout_id] = TimeLimit(self.rollout_time_limit)
+            bash_tool = BashTool(rollout.sandbox, self.command_timeout, time_limit)
             reward_function = self._reward_function(rollout)
             cookbook_env = build_agent_tool_env(
                 renderer=renderer,
@@ -295,7 +353,7 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
             )
             envs.append(GradedHoweverItEnds(
                 cookbook_env, grade_now=lambda reward_function=reward_function: reward_function([]),
-                already_graded=lambda rollout=rollout: rollout.grading_begun))
+                already_graded=lambda rollout=rollout: rollout.grading_begun, time_limit=time_limit))
         return envs
 
     async def _start_rollout(self, sources_at_start: str) -> Rollout:
@@ -361,15 +419,22 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
 
         async def reward(history: list[Message]) -> tuple[float, dict[str, float]]:
             rollout.grading_begun = True
-            result = await self.collect_and_grade(rollout)
-            if result.reward is None:
-                raise GradingFailed(f"{rollout.rollout_id}: " + "; ".join(result.could_not_grade))
+            try:
+                result = await self.collect_and_grade(rollout)
+                if result.reward is None:
+                    raise GradingFailed("; ".join(result.could_not_grade))
+            except Exception as error:
+                self.not_graded[rollout.rollout_id] = f"{type(error).__name__}: {error}"
+                raise
             return result.reward, {**result.metrics(), **self.extra_metrics.get(rollout.rollout_id, {})}
 
         return reward
 
     async def collect_and_grade(self, rollout: Rollout) -> Grade:
-        """Collect what the rollout left behind and score it. Changes nothing."""
+        """Collect what the rollout left behind and score it. Changes nothing in the warehouse or Airbyte."""
+        # Nothing the rollout left running may go on working while its result is read. If the container
+        # is already gone there is nothing to hold still; if the VM cannot be reached, the next line says so.
+        await self.host.run(["docker", "pause", f"agent-{rollout.rollout_id}"], timeout=60)
         # If a source changed while this rollout ran (its own doing or a sibling's),
         # its content check would be against the wrong data.
         watch = Stopwatch()
@@ -387,16 +452,20 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
             evidence, lambda settings: self.destination.wrote_into(settings, rollout.database), declared)
         watch.lap("grading_airbyte_seconds")
 
-        models = []
-        for name, gold in official.ground_truth_models(self.ground_truth_dir / self.task).items():
+        async def read(name: str, gold) -> DataModel:
             candidate = unreadable = problem = None
             try:
-                candidate = await asyncio.to_thread(self.destination.fetch_data_model, rollout.database, self.task, name)
+                candidate = await asyncio.to_thread(self.destination.fetch_data_model, rollout.database, self.task, name,
+                                                    most_rows(len(gold)))
             except CandidateProblem as error:       # the rollout's table is at fault: a wrong model
                 problem = str(error)
             except Exception as error:              # anything else: the grading is at fault
                 unreadable = f"{type(error).__name__}: {error}"
-            models.append(DataModel(name, tuple(official.sort_keys(self.task, name)), gold, candidate, unreadable, problem))
+            return DataModel(name, tuple(official.sort_keys(self.task, name)), gold, candidate, unreadable, problem)
+
+        # Read side by side, so that several slow tables take no longer than one.
+        models = await asyncio.gather(*(read(name, gold) for name, gold in
+                                        official.ground_truth_models(self.ground_truth_dir / self.task).items()))
         if not models:
             raise GradingFailed(f"no ground truth for {self.task} under {self.ground_truth_dir}")
         watch.lap("grading_models_seconds")
@@ -432,7 +501,8 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         The script compares it with what was loaded, for everything the rollouts share, and says so
         with exit code 3 if anything was changed, added or removed since."""
         result = await self.host.run(
-            ["elt-venv/bin/python", f"{self.host_scripts}/source_fingerprint.py", self.task], timeout=120)
+            ["elt-venv/bin/python", f"{self.host_scripts}/source_fingerprint.py", self.task],
+            timeout=600)        # about 3 s for most tasks; the two largest have some 100 million rows and need minutes
         if result.exit_code == 3:
             raise SourcesChanged(f"{self.task}: {result.stderr.strip()[-400:]}")
         if result.exit_code != 0:
@@ -462,6 +532,15 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / name).write_text(record.stdout)
 
+    def describe_endings(self) -> list[str]:
+        """For the person who runs this: the rollouts the time limit ended, and those that were not graded
+        and why. The second kind should be rare and never the rollout's own doing, so a rise is worth a look."""
+        return ([f"{rollout_id}: ended by its time limit and graded on what it left"
+                 for rollout_id, limit in self.time_limits.items()
+                 if limit.ended_the_rollout and rollout_id not in self.not_graded]
+                + [f"{rollout_id}: NOT GRADED, left out of its group: {' '.join(why.split())[:300]}"
+                   for rollout_id, why in self.not_graded.items()])
+
     # ---- cleaning up ------------------------------------------------------
 
     async def cleanup(self) -> None:
@@ -473,6 +552,9 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
         """
         started = time.monotonic()
         # Rollouts are removed side by side, as they were started; one rollout's steps stay in order.
+        for rollout in self.rollouts:
+            if rollout.rollout_id not in self.grades:
+                self.not_graded.setdefault(rollout.rollout_id, "it was stopped before it could be graded")
         await asyncio.gather(*(self._remove(rollout) for rollout in self.rollouts))
         if self.rollouts:
             self.cleanup_seconds += time.monotonic() - started
@@ -502,13 +584,15 @@ class EltEnvGroupBuilder(EnvGroupBuilder):
             logger.warning("cleanup: could not %s: %s", what, error)
 
     def rollout_strategy(self) -> RolloutStrategy:
-        """A rollout that fails (for example its grading could not be done) or
-        runs past the time limit is dropped, and the group still trains if at
-        least two rollouts finished. Nothing is retried: the cookbook retries
-        by asking for a whole new group, which here would start a database, an
-        Airbyte workspace and a container for every member just to use one."""
-        return MinViableGroup(min_successful=min(2, self.group_size), max_retries=0,
-                              per_rollout_timeout=self.rollout_time_limit)
+        """A rollout whose grading could not be done is dropped, and the group still
+        trains if at least two rollouts were graded. Nothing is retried: the cookbook
+        retries by asking for a whole new group, which here would start a database, an
+        Airbyte workspace and a container for every member just to use one.
+
+        A rollout that reaches its time limit is not dropped but graded (GradedHoweverItEnds).
+        The cookbook's timeout, which drops, is set far behind that and ends only what hangs."""
+        timeout = None if self.rollout_time_limit is None else self.rollout_time_limit + GRADING_ALLOWANCE
+        return MinViableGroup(min_successful=min(2, self.group_size), max_retries=0, per_rollout_timeout=timeout)
 
     def logging_tags(self) -> list[str]:
         return ["elt_bench", self.task]

@@ -232,6 +232,14 @@ def test_a_rollout_is_given_the_files_of_its_own_warehouse(vm_home, warehouse):
     assert json.loads((vm_home / "rollouts" / "run-1" / "guard" / "allowed_sources.json").read_text()) == [{"kind": "postgres"}]
 
 
+def test_a_rollouts_container_may_not_take_the_whole_machine():
+    """The rollouts of a group share the VM. One that used up its memory would stop the others from being graded."""
+    script = (VM_SCRIPTS / "start_agent_container.sh").read_text()
+    assert "LIMITS=(--memory 4g --memory-swap 4g --pids-limit 1024)" in script
+    (line,) = [line for line in script.splitlines() if "sleep infinity" in line]
+    assert '"${LIMITS[@]}" "$IMAGE"' in line
+
+
 def test_a_rollout_whose_warehouse_has_no_files_here_does_not_start(vm_home):
     done = start_container(vm_home, "databricks")
     assert done.returncode != 0 and "have not been written" in done.stderr

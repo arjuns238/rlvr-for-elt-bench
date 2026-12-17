@@ -110,13 +110,21 @@ class Destination(Protocol):
         """The rollout places that exist right now (to check that nothing was left behind)."""
 
     def check_source_tables(self, database: str, task: str, login: RolloutLogin) -> list[SourceTable]:
-        """The benchmark's content check on each source table the task asks for."""
+        """The benchmark's content check on each source table the task asks for.
 
-    def fetch_data_model(self, database: str, task: str, model: str) -> pd.DataFrame | None:
+        `login` is the rollout's. The rollout is over when this is asked, so stop what that login
+        still has running.
+
+        A table that is there but cannot be read because of how the rollout made it is DIFFERENT.
+        UNCHECKED is for a check that could not be run whatever the rollout did."""
+
+    def fetch_data_model(self, database: str, task: str, model: str, most_rows: int) -> pd.DataFrame | None:
         """One data model as the benchmark's grader reads it; None if the table is not there.
 
-        Raises reward.CandidateProblem when the grader's query fails because of
-        the table itself, and anything else when the warehouse could not be read.
+        Raises reward.CandidateProblem when it cannot be read because of how the rollout made it: the
+        query fails on it, takes too long, or it has more than `most_rows` rows. Raises anything else only
+        when the warehouse could not be read whatever the rollout did: that rollout is then not graded and
+        left out of its group, and a rollout must not be able to bring that about itself.
         """
 
 

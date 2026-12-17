@@ -5,7 +5,8 @@ This file checks that a destination's answers keep the environment safe:
 
   - a rollout cannot reach another rollout's data or the grading login;
   - a rollout cannot be paid for something it did not do;
-  - a rollout is not graded wrongly, and leaves nothing behind.
+  - a rollout is not graded wrongly, cannot get out of being graded by what it
+    leaves in its tables, and leaves nothing behind.
 
 It checks outcomes, never how a warehouse gets them: a database, a schema or a
 catalog per rollout are all fine, and so is any way of naming things.
@@ -56,7 +57,7 @@ from typing import Any, Protocol
 
 from elt_env import official
 from elt_env.destination import Destination, RolloutLogin
-from elt_env.reward import MISSING, UNCHECKED
+from elt_env.reward import DIFFERENT, MISSING, UNCHECKED, CandidateProblem
 
 # What one rollout must not be able to do to another's space. The kit has one method per kind.
 MUST_BE_REFUSED = {
@@ -161,6 +162,10 @@ class Kit(Protocol):
     def other_compute(self, session, space: Space) -> None:
         """Run something on compute other than what the rollout was given."""
 
+    def make_unreadable(self, session, space: Space, table: str) -> None:
+        """In the rollout's own space, make something called `table` that can be made but fails each
+        time it is read: for most warehouses a view that divides by zero."""
+
     def state(self, space: Space) -> Any:
         """What is in the space, read with the grading login: its tables and the marker's rows.
         Compared before and after the other rollout's attempts, so it must be comparable with ==."""
@@ -212,6 +217,8 @@ def check_offline(destination: Destination, kit: Kit, task: str = "human_resourc
         else:
             record(f"the kit can try to {what}", callable(getattr(kit, kind, None)),
                    f"the kit has neither a method `{kind}` nor a reason in `does_not_apply`")
+    record("the kit can make a table that fails when it is read", callable(getattr(kit, "make_unreadable", None)),
+           "the kit has no method `make_unreadable`")
     unknown = sorted(set(reasons) - set(CAN_BE_LEFT_OUT))
     record("nothing that cannot be left out is marked as not applying", not unknown, f"marked: {', '.join(unknown)}")
 
@@ -391,9 +398,28 @@ def check_on_account(destination: Destination, kit: Kit, task: str = "human_reso
         model = official.data_model_names(task, destination.name)[0]
         try:
             record("a data model that was not built is reported as not there",
-                   destination.fetch_data_model(owner.database, task, model) is None, "fetch_data_model returned a table")
+                   destination.fetch_data_model(owner.database, task, model, 1000) is None, "fetch_data_model returned a table")
         except Exception as error:
             record("a data model that was not built is reported as not there", False, f"{type(error).__name__}: {error}")
+
+        # ---- and a rollout cannot get out of being graded by leaving tables that break the reading of them
+        source = next(iter(official.source_table_rows(task)))
+        with kit.sign_in(owner) as session:
+            kit.make_unreadable(session, owner, model)
+            kit.make_unreadable(session, owner, source)
+        try:
+            destination.fetch_data_model(owner.database, task, model, 1000)
+            happened = "fetch_data_model returned something"
+        except CandidateProblem:
+            happened = ""
+        except Exception as error:
+            happened = f"it counts as a failed grading: {type(error).__name__}: {str(error)[:120]}"
+        record("a data model that fails when it is read counts as wrong", not happened, happened)
+        try:
+            content = {table.name: table.content for table in destination.check_source_tables(owner.database, task, owner.login)}[source]
+        except Exception as error:
+            content = f"{type(error).__name__}: {str(error)[:120]}"
+        record("a source table that fails when it is read counts as not loaded", content == DIFFERENT, f"verdict: {content}")
     finally:
         # ---- gone afterwards
         for name in names:

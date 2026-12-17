@@ -475,6 +475,96 @@ def test_a_task_whose_first_prompt_is_already_too_long_is_graded_as_nothing_done
     assert first.metrics["stop/max_tokens"] == 1.0 and first.metrics["graded_after_cookbook_ended_it"] == 1.0
 
 
+class Clock:
+    """Stands in for `time` in env.py, so a test can let time pass."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+
+def test_a_reply_that_comes_after_the_time_limit_is_not_run_and_the_rollout_is_graded(world, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(env_module, "time", clock)
+    builder, destination, env = cookbook_ended(world, monkeypatch, replies=[(bash_call("echo hello"), ParseTermination.STOP_SEQUENCE)] * 2,
+                                               rollout_time_limit=1800)
+    destination.models_built = False
+    run(env.initial_observation())
+    clock.now += 1799
+    assert not run(env.step([1])).episode_done
+    clock.now += 2
+    step = run(env.step([1]))
+    assert step.episode_done and step.reward == 0.5 and step.metrics["stop/rollout_timeout"] == 1.0
+    commands = [given for command, given in builder.host.inputs if command[:2] == ["docker", "exec"]]
+    assert commands == [b"echo hello"]                  # the first one only
+
+
+def test_a_command_may_run_no_longer_than_the_rollout_has_left(world, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(env_module, "time", clock)
+    builder, _, env = cookbook_ended(world, monkeypatch, replies=[(bash_call("sleep 9999"), ParseTermination.STOP_SEQUENCE)] * 2,
+                                     rollout_time_limit=1800)
+    run(env.initial_observation())
+    run(env.step([1]))
+    clock.now += 1750
+    run(env.step([1]))
+    limits = [command[command.index("timeout") + 2] for command in builder.host.commands if "timeout" in command]
+    assert limits == ["600", "50"]                      # the usual limit of one command, then what was left
+
+
+def test_commands_of_one_reply_that_come_after_the_limit_are_not_run(world, monkeypatch):
+    clock = Clock()
+    monkeypatch.setattr(env_module, "time", clock)
+    both = {**bash_call("first"), "tool_calls": bash_call("first")["tool_calls"] + bash_call("second")["tool_calls"]}
+    builder, _, env = cookbook_ended(world, monkeypatch, replies=[(both, ParseTermination.STOP_SEQUENCE)], rollout_time_limit=1800)
+    answer = builder.host.run
+
+    async def slow(command, stdin=None, timeout=None):
+        if command[:2] == ["docker", "exec"]:
+            clock.now += 1801
+        return await answer(command, stdin=stdin, timeout=timeout)
+
+    builder.host.run = slow
+    run(env.initial_observation())
+    step = run(env.step([1]))
+    assert step.episode_done and step.metrics["stop/rollout_timeout"] == 1.0 and step.reward == 1.0
+    assert [given for command, given in builder.host.inputs if command[:2] == ["docker", "exec"]] == [b"first"]
+
+
+def test_without_a_time_limit_a_rollout_has_all_the_time_it_needs(world, monkeypatch):
+    builder, _, env = cookbook_ended(world, monkeypatch, replies=[(bash_call("echo hello"), ParseTermination.STOP_SEQUENCE)])
+    run(env.initial_observation())
+    assert not run(env.step([1])).episode_done and builder.rollout_strategy().per_rollout_timeout is None
+
+
+def test_the_cookbooks_own_timeout_leaves_time_to_grade_a_rollout_that_used_all_of_its_own(world):
+    builder, *_ = world
+    builder.rollout_time_limit = 1800
+    assert builder.rollout_strategy().per_rollout_timeout == 1800 + env_module.GRADING_ALLOWANCE
+    # More than the grading's own limits add up to: the fingerprint, the content check twice, Airbyte's records,
+    # and the data models, which are read side by side (counted, read, and both once more).
+    assert env_module.GRADING_ALLOWANCE >= 600 + 2 * 600 + 300 + 2 * 600
+
+
+def test_nothing_a_rollout_left_running_goes_on_while_it_is_graded(world):
+    builder, host, destination, _ = world
+    envs = run(builder.make_envs())
+    order = []
+    answer, check = host.run, destination.check_source_tables
+
+    async def seen(command, stdin=None, timeout=None):
+        order.append(command[:2] + command[-1:])
+        return await answer(command, stdin=stdin, timeout=timeout)
+
+    host.run = seen
+    destination.check_source_tables = lambda *a: (order.append("the tables are checked"), check(*a))[1]
+    run(envs[0].message_env.step(FINISHED))
+    assert order[0] == ["docker", "pause", f"agent-{builder.rollouts[0].rollout_id}"]
+    assert "the tables are checked" in order[1:]
+
+
 def test_a_rollout_that_ended_by_itself_is_graded_once(world, monkeypatch):
     """The usual ending already called the reward function; the wrapper must not grade again."""
     builder, _, env = cookbook_ended(world, monkeypatch, replies=[(FINISHED, ParseTermination.STOP_SEQUENCE)])

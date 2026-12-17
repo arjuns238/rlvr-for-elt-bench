@@ -91,8 +91,10 @@ def blank_secrets_in(folder: Path, secrets: list[str]) -> int:
 
 
 def all_equal(group: EltEnvGroupBuilder) -> bool:
-    """Did every graded rollout of this group get the same reward? Then its update changes nothing."""
-    return len({grade.reward for grade in group.grades.values()}) == 1
+    """Did every graded rollout of this group get the same reward? Then its update changes nothing.
+    A group in which fewer than two could be graded says nothing about that."""
+    rewards = [grade.reward for grade in group.grades.values() if grade.reward is not None]
+    return len(rewards) >= 2 and len(set(rewards)) == 1
 
 
 async def stop_when_groups_keep_coming_out_equal(groups: list[EltEnvGroupBuilder], limit: int, training: asyncio.Future,
@@ -166,7 +168,7 @@ async def main() -> None:
     parser.add_argument("--max-turns", type=int, default=50)
     parser.add_argument("--max-tokens-per-turn", type=int, default=8192, help="enough to write a file in one reply")
     parser.add_argument("--command-timeout", type=int, default=600)
-    parser.add_argument("--rollout-time-limit", type=int, default=1800, help="seconds; a rollout still running then is dropped")
+    parser.add_argument("--rollout-time-limit", type=int, default=1800, help="seconds; a rollout still running then is stopped and graded on what it left")
     parser.add_argument("--time-limit", type=int, default=7200, help="seconds for the whole run")
     parser.add_argument("--learning-rate", type=float, default=1e-5, help="the cookbook's Harbor RL recipe uses 1e-5")
     parser.add_argument("--lora-rank", type=int, default=32)
@@ -268,6 +270,8 @@ async def main() -> None:
         rewards = [f"{rollout_id.split('-')[-1]}: " + ("none" if g.reward is None else f"{g.reward:.2f}")
                    for rollout_id, g in group.grades.items()]
         print(f"  group {number} ({group.task}): {rewards or 'no rollout was graded'}")
+        for line in group.describe_endings():
+            print(f"    {line}")
 
     metrics_file = log_path / "metrics.jsonl"
     if metrics_file.is_file():

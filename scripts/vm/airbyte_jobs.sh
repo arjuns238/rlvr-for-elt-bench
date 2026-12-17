@@ -36,8 +36,20 @@ WHY_FAILED='def why_failed: [.failureSummary.failures[]?
 api() {
   # api <path under the server root> [extra curl arguments]
   local path="$1"; shift
-  printf 'user = "%s:%s"\n' "$AIRBYTE_EMAIL" "$(airbyte_password)" \
+  printf 'user = "%s:%s"\n' "$AIRBYTE_EMAIL" "${PASSWORD:-$(airbyte_password)}" \
     | curl -s -K - -H 'Content-Type: application/json' -H 'accept: application/json' "$@" "$AIRBYTE_URL/$path"
+}
+
+every() {
+  # every <list and its query>: all entries of one of the public API's lists, one per line. A list comes
+  # 100 at a time, oldest first, so reading one page would leave out the newest.
+  local offset=0 page
+  while :; do
+    page="$(api "api/public/v1/$1&limit=100&offset=$offset" --fail --show-error)"
+    jq -c '.data[]?' <<<"$page"
+    (( $(jq '.data | length' <<<"$page") == 100 )) || break
+    offset=$((offset + 100))
+  done
 }
 
 case "${1:-jobs}" in
@@ -73,24 +85,25 @@ case "${1:-jobs}" in
     # a workspace in which nothing was loaded, and a correct rollout would be paid 0.
     workspace="${2:?workspace id}"
     tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-    api "api/public/v1/connections?workspaceIds=$workspace&limit=100&includeDeleted=true" --fail --show-error > "$tmp/connections.json"
-    api "api/public/v1/sources?workspaceIds=$workspace&limit=100&includeDeleted=true" --fail --show-error > "$tmp/sources.json"
-    api "api/public/v1/destinations?workspaceIds=$workspace&limit=100&includeDeleted=true" --fail --show-error > "$tmp/destinations.json"
-    api "api/public/v1/jobs?workspaceIds=$workspace&limit=100" --fail --show-error > "$tmp/jobs.json"
+    PASSWORD="$(airbyte_password)"      # looked up once, not for every request
+    for kind in connections sources destinations; do
+      every "$kind?workspaceIds=$workspace&includeDeleted=true" > "$tmp/$kind.jsonl"
+    done
+    every "jobs?workspaceIds=$workspace" > "$tmp/jobs.jsonl"
     : > "$tmp/details.jsonl"
-    for id in $(jq -r '.data[]?.jobId' "$tmp/jobs.json"); do
-      # The internal API keeps per-table statistics that the public one leaves out.
-      # Only the fields that are used are kept; the rest is mostly log text.
-      api "api/v1/jobs/get" -X POST -d "{\"id\": $id}" --fail --show-error \
+    for id in $(jq -r '.jobId' "$tmp/jobs.jsonl"); do
+      # The internal API keeps per-table statistics that the public one leaves out. This address also
+      # gives Airbyte's own total per table over all attempts of the job (streamAggregatedStats).
+      # Only the fields that are used are kept.
+      api "api/v1/jobs/get_without_logs" -X POST -d "{\"id\": $id}" --fail --show-error \
         | jq -c "$WHY_FAILED"'
-                 {job: (.job | {id, configType, configId, status}),
+                 {job: (.job | {id, configType, configId, status, streamAggregatedStats}),
                   attempts: [.attempts[] | {attempt: (.attempt | {id, status, totalStats, streamStats, failures: why_failed})}]}' \
         >> "$tmp/details.jsonl"
     done
-    jq -n --slurpfile c "$tmp/connections.json" --slurpfile s "$tmp/sources.json" \
-          --slurpfile d "$tmp/destinations.json" --slurpfile j "$tmp/jobs.json" --slurpfile jd "$tmp/details.jsonl" \
-      '{connections: ($c[0].data // []), sources: ($s[0].data // []), destinations: ($d[0].data // []),
-        jobs: ($j[0].data // []), job_details: $jd}'
+    jq -n --slurpfile c "$tmp/connections.jsonl" --slurpfile s "$tmp/sources.jsonl" \
+          --slurpfile d "$tmp/destinations.jsonl" --slurpfile j "$tmp/jobs.jsonl" --slurpfile jd "$tmp/details.jsonl" \
+      '{connections: $c, sources: $s, destinations: $d, jobs: $j, job_details: $jd}'
     ;;
   cancel)
     api "api/public/v1/jobs/${2:?job id}" -X DELETE | jq -c '{jobId, status}'

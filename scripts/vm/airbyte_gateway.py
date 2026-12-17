@@ -305,8 +305,10 @@ class AirbyteGateway:
                    False, reason or detail)
 
         def pass_on(query: str | None = None, new_body: bytes | None = None) -> tuple[int, str, bytes]:
+            # The address is put together from the parts that were checked below, never taken from the
+            # request: Airbyte's web server would follow a ".." in it to somewhere else.
             query = url.query if query is None else query
-            return self._ask(method, url.path + ("?" + query if query else ""),
+            return self._ask(method, PUBLIC_API + "/".join(parts) + ("?" + query if query else ""),
                              body if new_body is None else new_body, request.headers.get("Content-Type"))
 
         def write_checked(kind: str, object_id: str | None, new_body: bytes | None = None) -> None:
@@ -356,10 +358,15 @@ class AirbyteGateway:
             return answer(*self._ask("POST", INTERNAL_API + address, json.dumps(wanted).encode()), True)
         if not url.path.startswith(PUBLIC_API):
             return refuse("only Airbyte's API is available: " + PUBLIC_API + " and, for a job's record, " + INTERNAL_API)
-        parts = [part for part in url.path[len(PUBLIC_API):].split("/") if part]
-        kind = parts[0] if parts else "health"
+        # The public API has addresses of two shapes, <kind> and <kind>/<id>. Anything longer, and anything
+        # with a character that no kind and no id has, such as the dots of ".." or a "%", goes no further.
+        parts = url.path[len(PUBLIC_API):].removesuffix("/").split("/")
+        if not 1 <= len(parts) <= 2 or not all(re.fullmatch(r"[A-Za-z0-9_-]+", part) for part in parts):
+            return refuse(f"no such address: Airbyte's public API has only {PUBLIC_API}<kind> and {PUBLIC_API}<kind>/<id>, "
+                          "for example " + PUBLIC_API + "connections", status=404)
+        kind = parts[0]
 
-        if kind == "health":
+        if kind == "health" and len(parts) == 1:
             return answer(*pass_on(), True)
 
         if kind == "workspaces":
@@ -376,7 +383,7 @@ class AirbyteGateway:
                 payload = json.dumps(listing).encode()
             return answer(status, content_type, payload, True)
 
-        if kind == "streams":           # the tables a source offers; Airbyte reads from the source to answer
+        if kind == "streams" and len(parts) == 1:           # the tables a source offers; Airbyte reads from the source to answer
             asked = urllib.parse.parse_qs(url.query)
             if method != "GET" or not all(self._owns("sources", s) for s in asked.get("sourceId", [""])) \
                     or not all(self._owns("destinations", d) for d in asked.get("destinationId", [])):

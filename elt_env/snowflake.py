@@ -64,6 +64,7 @@ OUTSIDE_STORAGE_SETTINGS = ("REQUIRE_STORAGE_INTEGRATION_FOR_STAGE_CREATION", "R
 
 # Snowflake's error number for "object does not exist or not authorized".
 OBJECT_DOES_NOT_EXIST = 2003
+QUERY_STOPPED = "57014"     # SQLSTATE of a query that was stopped, by a time limit or by hand
 
 
 def _new_password(length: int = 32) -> str:
@@ -111,6 +112,7 @@ def rights_of_everybody(cursor) -> list[str]:
 class SnowflakeDestination:
     credential_file: Path
     name: str = "snowflake"
+    read_limit: int = 600       # seconds for one read of the grading: the content check, or one data model
 
     # ---- logins -----------------------------------------------------------
 
@@ -182,6 +184,7 @@ class SnowflakeDestination:
         database = identifier(database)
         with self._connect_as_harness() as connection:
             cursor = connection.cursor()
+            self._stop_queries(cursor, f"{database}_USER")
             cursor.execute(f"drop database if exists {database}")
             cursor.execute(f"drop user if exists {database}_USER")
             cursor.execute(f"drop role if exists {database}_ROLE")
@@ -228,23 +231,76 @@ class SnowflakeDestination:
                 f"create or replace database {identifier(database)} clone {identifier(source)}")
 
     # ---- evidence for the reward ------------------------------------------
+    #
+    # A rollout decides what is in its own space, so it can also leave something there that cannot be
+    # read: a view that divides by zero, or one that runs for hours. That is a wrong table, as it is
+    # for the official grader, and not a failed grading. If it were one, the rollout would be left out
+    # of its group's update, and a rollout on its way to a 0 would do better by breaking its own tables.
+    # So when a read fails twice, Snowflake itself is asked something that needs nothing of the
+    # rollout's (`_answers`). If that works, the rollout's table is at fault; if not, the grading is.
+
+    def _answers(self) -> bool:
+        """Does Snowflake run a query for the grading login right now? One that needs the warehouse's compute."""
+        try:
+            with self._connect_as_harness() as connection:
+                return connection.cursor().execute(
+                    "select count(*) from table(generator(rowcount => 10))").fetchone()[0] == 10
+        except Exception:
+            return False
+
+    def _stop_queries(self, cursor, user: str) -> None:
+        """A query goes on when the program that sent it is gone. The rollouts share one warehouse,
+        so one left running would slow down the others, and those that come after."""
+        cursor.execute(f"alter user if exists {identifier(user)} abort all queries")
 
     def check_source_tables(self, database: str, task: str, login: RolloutLogin) -> list[SourceTable]:
         """The benchmark's content check on each source table the task asks for.
 
         Runs evaluation/eva_stage1_stored.py unchanged, as its own program, and
         reads the file it writes. That script only accepts a password login,
-        so it signs in with the rollout's own login.
+        so it signs in with the rollout's own login. The rollout is over by now,
+        so whatever it still has running in Snowflake is stopped first.
 
-        If the check cannot be run or leaves no verdict for a table, that table
-        is marked UNCHECKED, which makes the reward None: a failed check is not
-        evidence about the rollout.
+        A table the check could not read because of how it was made is DIFFERENT (see
+        above). If the check itself could not be run, its tables are UNCHECKED, which
+        makes the reward None: that is not evidence about the rollout.
         """
         expected = official.source_table_rows(task)
+        with self._connect_as_harness() as connection:
+            self._stop_queries(connection.cursor(), login.username)
+        for _ in range(2):
+            saved, out_of_time = self._content_check(database, task, login)
+            unread = [name for name in expected if saved.get(name, {}).get("status") not in CONTENT_CHECK_STATUS]
+            if not unread or out_of_time:
+                break
+        at_fault: set[str] = set()
+        if unread and self._answers():
+            if out_of_time:
+                at_fault = set(unread) if self._has_what_airbyte_does_not_make(database, task, expected) else set()
+            else:       # the check ran, and says itself that a query on this table failed
+                at_fault = {name for name in unread if saved.get(name, {}).get("status") == "error"}
+        return [SourceTable(name, rows_expected=rows,
+                            content=CONTENT_CHECK_STATUS.get(saved.get(name, {}).get("status"),
+                                                             DIFFERENT if name in at_fault else UNCHECKED),
+                            rows_found=saved.get(name, {}).get("run_rows"))
+                for name, rows in expected.items()]
+
+    def _has_what_airbyte_does_not_make(self, database: str, task: str, expected: dict[str, int]) -> bool:
+        """Is one of the source tables not a plain table, or larger than the source? Asked when the check ran
+        out of time, which a large source could cause as well; that would be the limit's fault and not the rollout's."""
+        wanted = {name.upper(): rows for name, rows in expected.items()}
+        with self._connect_as_harness() as connection:
+            found = connection.cursor().execute(
+                f"select table_name, table_type, row_count from {identifier(database)}.information_schema.tables "
+                f"where table_schema = '{identifier(task)}'").fetchall()
+        return any(kind != "BASE TABLE" or (rows or 0) > wanted[name.upper()]
+                   for name, kind, rows in found if name.upper() in wanted)
+
+    def _content_check(self, database: str, task: str, login: RolloutLogin) -> tuple[dict, bool]:
+        """Run the benchmark's check once. What it said about each table, and whether it ran out of time."""
         script = official.content_check_script(self.name)
         folder = f"elt_env_{identifier(database).lower()}"
         results = script.parent / "agent_results" / folder
-        saved: dict = {}
         with tempfile.TemporaryDirectory() as private:      # created readable by this user only
             credential = Path(private) / "snowflake_credential.json"
             credential.write_text(json.dumps(self._benchmark_credential(login)))
@@ -252,45 +308,62 @@ class SnowflakeDestination:
                 subprocess.run(
                     [sys.executable, str(script), "evaluate", "--credential", str(credential),
                      "--database", identifier(database), "--folder", folder, "--only", task],
-                    cwd=script.parent.parent, check=True, capture_output=True, text=True, timeout=600)
-                saved = json.loads((results / "stage1_stored.json").read_text())["tables"].get(task, {})
+                    cwd=script.parent.parent, check=True, capture_output=True, text=True, timeout=self.read_limit)
+                return json.loads((results / "stage1_stored.json").read_text())["tables"].get(task, {}), False
+            except subprocess.TimeoutExpired:
+                return {}, True
             except (subprocess.SubprocessError, OSError, ValueError, KeyError):
-                saved = {}
+                return {}, False
             finally:
                 shutil.rmtree(results, ignore_errors=True)
-        return [SourceTable(name, rows_expected=rows,
-                            content=CONTENT_CHECK_STATUS.get(saved.get(name, {}).get("status"), UNCHECKED),
-                            rows_found=saved.get(name, {}).get("run_rows"))
-                for name, rows in expected.items()]
 
-    def fetch_data_model(self, database: str, task: str, model: str) -> pd.DataFrame | None:
+    def fetch_data_model(self, database: str, task: str, model: str, most_rows: int) -> pd.DataFrame | None:
         """One data model as the benchmark's grader reads it, or None if the table is not there.
 
         Uses the benchmark's own Snowflake connector, and its own query for the
         model when it has one (eva_stage2.py lines 340-346). Reading the table
         any other way can change how numbers are written out, and with that the verdict.
 
-        If the query fails because of the table itself (for example it has no
-        key column to sort by), `CandidateProblem` is raised and the model
-        counts as wrong, as it does for the official grader. Snowflake reports
-        such errors with a code starting "42". Any other failure is raised as
-        it is: it says nothing about the rollout.
+        If the table cannot be read because of how it was made, `CandidateProblem` is
+        raised and the model counts as wrong, as it does for the official grader, which
+        counts any error as wrong. That is the case when it has more than `most_rows`
+        rows, when reading it takes longer than `read_limit`, and when reading it fails
+        twice although Snowflake answers. If Snowflake does not answer, the error is
+        raised as it is: it says nothing about the rollout.
         """
         import snowflake.connector
 
+        failed: Exception | None = None
+        for _ in range(2):
+            try:
+                return self._read_model(database, task, model, most_rows)
+            except CandidateProblem:
+                raise
+            except snowflake.connector.errors.ProgrammingError as error:
+                failed = error
+                if error.errno == OBJECT_DOES_NOT_EXIST:
+                    return None
+                # Not worth a second try: the query does not fit the table (no key column, say), or took too long.
+                if error.sqlstate == QUERY_STOPPED or str(error.sqlstate or "").startswith("42"):
+                    break
+            except Exception as error:      # also what Python cannot represent, such as a date in the year 99999
+                failed = error
+        if not self._answers():
+            raise failed
+        reason = str(getattr(failed, "msg", None) or failed).strip().splitlines()[-1:] or [type(failed).__name__]
+        raise CandidateProblem(f"the grader's query failed on this table: {reason[0][:200]}") from None
+
+    def _read_model(self, database: str, task: str, model: str, most_rows: int) -> pd.DataFrame:
         connector = official.connectors().get_connector("snowflake", self._harness_login())
         try:
+            connector.conn().cursor().execute(f"alter session set statement_timeout_in_seconds = {int(self.read_limit)}")
+            rows = connector.table_size(identifier(database), task, model)
+            if rows > most_rows:
+                raise CandidateProblem(f"{rows} rows, too many to be right")
             sql = official.evaluation_sql(task, model)
             if sql is not None:
                 return connector.query_evaluation_sql(sql, identifier(database))
             return connector.fetch_table(identifier(database), task, model)
-        except snowflake.connector.errors.ProgrammingError as error:
-            if error.errno == OBJECT_DOES_NOT_EXIST:
-                return None
-            if str(error.sqlstate or "").startswith("42"):
-                reason = str(error.msg).strip().splitlines()[-1][:200]
-                raise CandidateProblem(f"the grader's query failed on this table: {reason}") from None
-            raise
         finally:
             connector.close()
 
@@ -385,6 +458,10 @@ class SnowflakeKit:
     def other_compute(self, session, space) -> None:
         self._one_of(session, "describe compute pool system_compute_pool_cpu", "describe compute pool system_compute_pool_gpu",
                      "use warehouse system$streamlit_notebook_wh", "use warehouse snowflake_learning_wh")
+
+    def make_unreadable(self, session, space, table) -> None:
+        session.cursor().execute(f"create or replace view {self._table(space, identifier(table))} as "
+                                 "select 1 / (column1 - 1) as x from values (1), (2)")
 
     def state(self, space):
         """The tables of the task's schema and the marker's rows, read with the harness login."""
