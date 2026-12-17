@@ -290,12 +290,24 @@ host key). The grading credential then sits on the machine where the model's
 commands run, inside containers that cannot read the host's files; the
 two-machine set-up keeps it off that machine altogether.
 
-**A Snowflake account.** `scripts/snowflake/bootstrap.sh` prints SQL for the
-account's owner to run once; `scripts/snowflake/setup_account.py` does the
-rest and writes `snowflake_credential.json`, which git ignores.
-`scripts/vm/push_snowflake_credential.sh` copies the part the benchmark's own
-set-up scripts expect to the VM. `scripts/check_destination.py --destination snowflake`
-checks the result (it makes and drops two temporary rollout spaces).
+**A Snowflake account.** A trial account is enough. On the laptop, in this
+order:
+
+```bash
+scripts/snowflake/bootstrap.sh              # makes a key for the grading login and prints SQL
+# paste all of that SQL into a worksheet on Snowflake's web page, as the account's owner, and run all of it
+uv run --extra snowflake python scripts/snowflake/setup_account.py --account <account identifier>
+uv run --extra snowflake python scripts/check_destination.py --destination snowflake
+scripts/vm/push_snowflake_credential.sh azureuser@<vm address>      # after download_benchmark.sh has run on the VM
+```
+
+The account identifier looks like `MYORG-MYACCOUNT`; in a worksheet,
+`select current_organization_name() || '-' || current_account_name();` prints it.
+`setup_account.py` makes the login and the compute warehouse the benchmark
+expects and writes `snowflake_credential.json`, which git ignores.
+`check_destination.py` checks the result (it makes and drops two temporary
+rollout spaces), and the last command copies the part the benchmark's own
+set-up scripts expect to the VM.
 
 The second half of that SQL, `scripts/snowflake/lock_down.sql`, takes back
 rights that Snowflake gives every login by itself (AI functions, compute
