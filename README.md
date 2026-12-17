@@ -23,7 +23,7 @@ uv sync                         # uses Python 3.11 (.python-version), which uv d
 uv run pytest
 ```
 
-About 600 tests, two minutes. They need no account, no key and no network:
+About 720 tests, four minutes. They need no account, no key and no network:
 every test runs with outside connections refused. `.github/workflows/tests.yml`
 runs the same three commands on Linux at every push.
 
